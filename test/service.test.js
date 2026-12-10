@@ -5,7 +5,17 @@ import http from 'node:http';
 import { createApp } from '../server.js';
 
 const SITE = 'https://example-practice.test';
-const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false };
+const FORMS = () => ({ forms: [
+  { id: 'contact', name: 'Contact form', fields: [
+    { name: 'name', label: 'Your name', type: 'text', required: true },
+    { name: 'email', label: 'Email', type: 'email', required: true },
+    { name: 'topic', label: 'Topic', type: 'choice', options: ['Billing', 'Other'] },
+    { name: 'message', label: 'Message', type: 'long', required: true },
+    { name: 'ok', label: 'OK to email back', type: 'checkbox' },
+  ] },
+  { id: 'feedback', name: 'Share feedback', fields: [{ name: 'message', label: 'Feedback', type: 'long', required: true }] },
+] });
+const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS() };
 let google, googleUrl;
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${s.address().port}`)));
 
@@ -17,6 +27,7 @@ before(async () => {
       const url = decodeURIComponent(req.url);
       const json = (code, b) => (res.writeHead(code, { 'content-type': 'application/json' }), res.end(JSON.stringify(b)));
       if (url.startsWith('/spreadsheets/d/')) return fake.open ? json(200, {}) : json(401, {});
+      if (url.startsWith('/forms.json')) return fake.forms === null ? json(500, {}) : json(200, fake.forms);
       if (url.startsWith('/project')) return res.end('pretend-project');
       if (url.startsWith('/v1/projects/pretend-project/secrets/recaptcha-secret/')) return fake.keyDenied ? json(403, {}) : fake.key === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.key).toString('base64') } });
       if (url.startsWith('/token')) return json(200, { access_token: 'pretend', expires_in: 3600 });
@@ -27,17 +38,17 @@ before(async () => {
       if (url.includes(':batchUpdate')) return body.requests.forEach((q) => fake.tabs.push(q.addSheet.properties.title)), json(200, {});
       if (url.includes(':append')) return fake.rows.push(body.values[0]), json(200, {});
       if (url.includes('/values/') && req.method === 'PUT') return (fake.cells[url.split('/values/')[1].split('?')[0]] = body.values[0]), json(200, {});
-      if (url.includes('/values/')) return json(200, fake.cells["'Waitlist'!A1"] ? { values: [['Received']] } : {});
+      if (url.includes('/values/')) { const top = fake.cells[`${url.split('/values/')[1].split('!')[0]}!A1`]; return json(200, top ? { values: [top] } : {}); }
       return json(200, { sheets: fake.tabs.map((title) => ({ properties: { title } })) });
     });
   });
   googleUrl = await listen(google);
 });
 after(() => google.close());
-beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false }));
+beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS() }));
 
 async function start(extra = {}) {
-  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
+  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, forms: `${googleUrl}/forms.json`, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
   const url = await listen(app);
   return { url, stop: () => app.close() };
 }
@@ -216,5 +227,61 @@ test('Open waitlist forwards to the Sheet and shows nothing itself', async () =>
   const r = await fetch(`${s.url}/open`, { redirect: 'manual' });
   assert.equal(r.status, 302);
   assert.equal(r.headers.get('location'), 'https://docs.google.com/spreadsheets/d/pretend-sheet/edit');
+  s.stop();
+});
+
+const send = (url, id, body) => fetch(`${url}/submit/${id}`, { method: 'POST', headers: { origin: SITE, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const hello = () => ({ name: 'Test Person', email: 'test@example.com', topic: 'Other', message: 'Made-up message.', ok: true });
+
+test('a form the website describes gets its own tab, with its questions as the column titles', async () => {
+  const s = await start();
+  assert.equal((await send(s.url, 'contact', hello())).status, 200);
+  assert.equal((await send(s.url, 'feedback', { message: 'Made-up feedback.' })).status, 200);
+  assert.ok(fake.tabs.includes('Contact form') && fake.tabs.includes('Share feedback'));
+  assert.deepEqual(fake.cells["'Contact form'!A1"], ['Received', 'Your name', 'Email', 'Topic', 'Message', 'OK to email back']);
+  assert.deepEqual(fake.rows[0].slice(1), ['Test Person', 'test@example.com', 'Other', 'Made-up message.', 'Yes']);
+  assert.deepEqual(fake.rows[1].slice(1), ['Made-up feedback.']);
+  assert.equal((await post(s.url, good())).status, 200); // the built-in waitlist still works beside them
+  s.stop();
+});
+
+test('a described form refuses wrong answers and unknown forms, and saves nothing', async () => {
+  const s = await start();
+  for (const bad of [{ ...hello(), name: '' }, { ...hello(), email: 'nope' }, { ...hello(), topic: 'Something else' }, { ...hello(), ok: 'yes' }]) {
+    assert.equal((await send(s.url, 'contact', bad)).status, 400);
+  }
+  assert.equal((await send(s.url, 'no-such-form', hello())).status, 404);
+  assert.equal(fake.rows.length, 0);
+  s.stop();
+});
+
+test('a question added later becomes a new column at the end, and moved columns still line up', async () => {
+  const s = await start();
+  fake.tabs.push('Contact form');
+  fake.cells["'Contact form'!A1"] = ['Email', 'Received', 'Your name', 'An old question'];
+  assert.equal((await send(s.url, 'contact', hello())).status, 200);
+  assert.deepEqual(fake.cells["'Contact form'!A1"], ['Email', 'Received', 'Your name', 'An old question', 'Topic', 'Message', 'OK to email back']);
+  assert.equal(fake.rows[0][0], 'test@example.com');
+  assert.deepEqual(fake.rows[0].slice(2), ['Test Person', '', 'Other', 'Made-up message.', 'Yes']);
+  s.stop();
+});
+
+test('when the website cannot say which forms exist, the form is refused and nothing is saved', async () => {
+  const s = await start();
+  fake.forms = null;
+  const r = await send(s.url, 'contact', hello());
+  assert.equal(r.status, 503);
+  assert.match((await r.json()).error, /Nothing was saved/);
+  assert.equal(fake.rows.length, 0);
+  s.stop();
+});
+
+test('a list of forms with bad parts: the bad parts are left out', async () => {
+  const s = await start();
+  fake.forms = { forms: [{ id: 'Bad ID', name: 'x', fields: [] }, { id: 'ok', name: "Service check", fields: [{ name: 'a', label: 'A', type: 'text' }] },
+    { id: 'fine', name: 'Fine [form]', fields: [{ name: 'company', label: 'Trap', type: 'text' }, { name: 'a', label: 'A', type: 'nonsense' }, { name: 'b', label: 'B', type: 'text' }] }] };
+  assert.equal((await send(s.url, 'ok', { a: 'x' })).status, 404);
+  assert.equal((await send(s.url, 'fine', { b: 'Made up' })).status, 200);
+  assert.deepEqual(fake.cells["'Fine form'!A1"], ['Received', 'B']);
   s.stop();
 });

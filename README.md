@@ -14,6 +14,19 @@ to it. The website's builder never receives, stores or can read an entry.
 
 There is no address that reads, lists, changes or deletes entries. To see entries, open the Sheet.
 
+## More than one form
+
+The website can describe its own forms, and each gets its own tab in the same Sheet.
+
+- The website publishes a list of its forms at `/forms.json`: each form's id, name and questions. Questions only, never answers.
+- A page sends an entry to `POST /submit/<form id>`. The service reads the list from the same website the entry came from, checks every answer against that form's questions, and adds a row to the tab named after the form. The tab is made the first time it is needed.
+- Columns go by title. A question added later gets a new column at the end. A column someone moved in the Sheet still gets the right answer.
+- Renaming a form starts a new tab. The old tab and its rows stay.
+- If the website's list cannot be read, the last good list is used. With none, the form is refused and the visitor is told nothing was saved.
+- `POST /submit` (no id) is still the built-in waitlist form.
+
+The list is read from `<your website>/forms.json`. Set `FORMS_URL` only if it lives somewhere else.
+
 ## How it protects the form
 
 - Only pages on the website addresses you list may send entries.
