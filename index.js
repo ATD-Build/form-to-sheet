@@ -5,6 +5,7 @@ import { createApp } from './server.js';
 const app = createApp({
   sheetId: process.env.SHEET_ID || '',
   allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean),
+  formsUrl: process.env.FORMS_URL || '', // optional: where to read the list of forms, if not <website>/forms.json
   recaptchaMinScore: Number(process.env.RECAPTCHA_MIN_SCORE || 0.5),
 });
 const port = parseInt(process.env.PORT, 10) || 8080;

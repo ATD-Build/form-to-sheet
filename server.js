@@ -1,6 +1,7 @@
-// Receives a waitlist form from a website and adds it as a row in a Google Sheet.
+// Receives forms from a website and adds each entry as a row in a Google Sheet, one tab per form.
 //
-// What it will do:   add a row (POST /submit), report its own health (GET /status).
+// What it will do:   add a row (POST /submit for the waitlist, POST /submit/<form> for a form the website
+//                    describes in its own /forms.json), report its own health (GET /status).
 // What it won't do:  read, list, change or delete entries. There is no code path for it.
 // What it never logs or reports: anything a visitor typed.
 import http from 'node:http';
@@ -24,6 +25,60 @@ const PER_ADDRESS = 5; // entries one address may send...
 const WINDOW_MS = 10 * 60_000; // ...in this long
 const CHECK_EVERY_MS = 10 * 60_000;
 const RECHECK_AFTER_FAILING_MS = 30_000; // look again sooner while something is wrong
+const FORMS_FOR_MS = 60_000; // how long the website's list of forms is trusted before it is read again
+const FORMS_MAX_BYTES = 200_000;
+const MAX_FORMS = 40;
+const MAX_FIELDS = 40;
+
+// ---- forms the website describes ----
+// The website publishes which forms exist and what each one asks: { forms: [{ id, name, fields: [{ name, label, type, required, options }] }] }.
+// That list holds questions only, never answers. Everything in it is checked here before it is used.
+const KINDS = {
+  text: { max: 200 }, long: { max: 5000 }, email: { max: 200, pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ }, phone: { max: 40 },
+  date: { max: 10, pattern: /^\d{4}-\d{2}-\d{2}$/ }, choice: { max: 200 }, checkbox: {},
+};
+const tabName = (name) => name.replace(/[\[\]*?:\/\\']/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
+export function readForms(j) {
+  const out = new Map();
+  for (const f of Array.isArray(j?.forms) ? j.forms.slice(0, MAX_FORMS) : []) {
+    if (!f || typeof f.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,59}$/.test(f.id) || typeof f.name !== 'string') continue;
+    const tab = tabName(f.name);
+    if (!tab || tab === CHECK || [...out.values()].some((o) => o.tab === tab)) continue;
+    const fields = [], labels = new Set(['Received']);
+    for (const q of Array.isArray(f.fields) ? f.fields.slice(0, MAX_FIELDS) : []) {
+      if (!q || typeof q.name !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(q.name) || q.name === 'company' || q.name === 'token') continue;
+      const label = typeof q.label === 'string' ? q.label.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+      if (!label || labels.has(label) || !KINDS[q.type] || fields.some((x) => x.name === q.name)) continue;
+      const options = q.type === 'choice' ? (Array.isArray(q.options) ? q.options : []).filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim().slice(0, 200)).slice(0, 60) : null;
+      if (q.type === 'choice' && !options.length) continue;
+      labels.add(label);
+      fields.push({ name: q.name, label, type: q.type, required: q.required === true, options });
+    }
+    if (fields.length) out.set(f.id, { tab, fields });
+  }
+  return out;
+}
+// One entry for a described form: the answers by column title, or the name of the answer that is wrong.
+function readAnswers(form, body) {
+  const answers = {};
+  for (const f of form.fields) {
+    const v = body[f.name];
+    if (f.type === 'checkbox') {
+      if (v != null && typeof v !== 'boolean') return { problem: f.name };
+      if (f.required && v !== true) return { problem: f.name };
+      answers[f.label] = v === true ? 'Yes' : 'No';
+      continue;
+    }
+    if (v != null && typeof v !== 'string') return { problem: f.name };
+    const s = (v || '').trim(), k = KINDS[f.type];
+    if (!s && f.required) return { problem: f.name };
+    if (s.length > k.max) return { problem: f.name };
+    if (s && k.pattern && !k.pattern.test(s)) return { problem: f.name };
+    if (s && f.options && !f.options.includes(s)) return { problem: f.name };
+    answers[f.label] = s;
+  }
+  return { answers };
+}
 
 // Every field the form may send, in the order of the Sheet's columns.
 const text = (max, required = false) => ({ max, required });
@@ -63,7 +118,7 @@ function readEntry(body) {
 
 export function createApp(config, replaceForTests = {}) {
   const G = { ...GOOGLE, ...replaceForTests };
-  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map() };
+  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map(), forms: new Map() };
 
   async function token() {
     if (state.token && Date.now() < state.tokenUntil) return state.token;
@@ -112,6 +167,39 @@ export function createApp(config, replaceForTests = {}) {
     const top = await sheets('GET', range(ENTRIES, 'A1:A1'));
     if (!top.values) await sheets('PUT', `${range(ENTRIES, 'A1')}?valueInputOption=RAW`, { values: [HEADER] });
     state.ready = true;
+  }
+  // The website's list of forms, read from the same website the entry came from. A list that cannot be read
+  // falls back to the last good one; with none, the form is refused.
+  async function formsOf(origin) {
+    const had = state.forms.get(origin);
+    if (had && Date.now() < had.until) return had.forms;
+    try {
+      const r = await fetch(G.forms || config.formsUrl || `${origin}/forms.json`, { redirect: 'error', signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });
+      if (!r.ok) throw new Error(`the website answered ${r.status}`);
+      const raw = await r.text();
+      if (raw.length > FORMS_MAX_BYTES) throw new Error('the list is too long');
+      const forms = readForms(JSON.parse(raw));
+      state.forms.set(origin, { forms, until: Date.now() + FORMS_FOR_MS });
+      return forms;
+    } catch (e) {
+      console.error(`The website's list of forms could not be read: ${e.message}`);
+      if (had) return (had.until = Date.now() + RECHECK_AFTER_FAILING_MS), had.forms;
+      return null;
+    }
+  }
+  // Adds a row to a form's own tab. The tab is made if it is missing. Columns go by title: a question added later
+  // gets a new column at the end, and a column someone moved in the Sheet still gets the right answer.
+  async function addAnswers(form, answers) {
+    await getReady();
+    const have = (await sheets('GET', '?fields=sheets.properties.title')).sheets.map((s) => s.properties.title);
+    if (!have.includes(form.tab)) await sheets('POST', ':batchUpdate', { requests: [{ addSheet: { properties: { title: form.tab } } }] });
+    const was = ((await sheets('GET', range(form.tab, '1:1'))).values || [[]])[0].map((c) => String(c));
+    const header = was.length ? [...was] : ['Received'];
+    for (const f of form.fields) if (!header.includes(f.label)) header.push(f.label);
+    if (header.length !== was.length) await sheets('PUT', `${range(form.tab, 'A1')}?valueInputOption=RAW`, { values: [header] });
+    const now = new Date().toISOString();
+    const row = header.map((h) => (h === 'Received' ? now : answers[h] ?? ''));
+    await sheets('POST', `${range(form.tab, 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { values: [row] });
   }
   // RAW means a value such as "=SUM(...)" is stored as text and never runs as a formula.
   async function addRow(row) {
@@ -216,7 +304,8 @@ export function createApp(config, replaceForTests = {}) {
         res.writeHead(302, { location: `${GOOGLE.docs}/spreadsheets/d/${encodeURIComponent(config.sheetId)}/edit`, 'cache-control': 'no-store' });
         return res.end();
       }
-      if (path !== '/submit') return send(404, { ok: false, error: 'Nothing is at this address.' });
+      const formId = path.startsWith('/submit/') ? path.slice(8) : '';
+      if (path !== '/submit' && !/^[a-z0-9][a-z0-9-]{0,59}$/.test(formId)) return send(404, { ok: false, error: 'Nothing is at this address.' });
 
       // Browsers only. A page on any other website is refused before anything is read.
       if (!origin || !config.allowedOrigins.includes(origin)) return send(403, { ok: false, error: 'This form only accepts entries from its own website. Nothing was saved.' });
@@ -238,14 +327,23 @@ export function createApp(config, replaceForTests = {}) {
       // The hidden field people never see. A program that fills it in is told "ok" and nothing is saved.
       if (body.company) return send(200, { ok: true }, cors);
 
-      const entry = readEntry(body);
+      // /submit is the built-in waitlist. /submit/<form> is a form the website describes.
+      let form = null;
+      if (formId) {
+        const forms = await formsOf(origin);
+        if (!forms) return send(503, { ok: false, error: 'This form is not available right now. Nothing was saved.' }, cors);
+        form = forms.get(formId);
+        if (!form) return send(404, { ok: false, error: 'That form does not exist. Nothing was saved.' }, cors);
+      }
+      const entry = form ? readAnswers(form, body) : readEntry(body);
       if (entry.problem) return send(400, { ok: false, error: 'One of the answers is missing or not in the expected form. Nothing was saved.', field: entry.problem }, cors);
       if (!(await human(body.token))) return send(400, { ok: false, error: 'The spam check did not pass. Please try again. Nothing was saved.' }, cors);
 
       if (state.sharing !== 'private' || Date.now() - state.sharingAt > CHECK_EVERY_MS) [state.sharing, state.sharingAt] = [await sharing(), Date.now()];
       if (state.sharing === 'public') return send(503, { ok: false, error: 'The form is paused for a safety check on our side. Nothing was saved.' }, cors);
       try {
-        await addRow(entry.row);
+        if (form) await addAnswers(form, entry.answers);
+        else await addRow(entry.row);
         // A saved entry proves the path to the Sheet works, the same as a check does.
         [state.lastCheck, state.lastCheckOk] = [new Date().toISOString(), true];
       } catch (e) {
