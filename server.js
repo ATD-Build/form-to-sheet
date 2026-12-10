@@ -1,0 +1,231 @@
+// Receives a waitlist form from a website and adds it as a row in a Google Sheet.
+//
+// What it will do:   add a row (POST /submit), report its own health (GET /status).
+// What it won't do:  read, list, change or delete entries. There is no code path for it.
+// What it never logs or reports: anything a visitor typed.
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
+
+const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+const GOOGLE = {
+  sheets: 'https://sheets.googleapis.com',
+  token: 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token?scopes=https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/cloud-platform',
+  project: 'http://metadata.google.internal/computeMetadata/v1/project/project-id',
+  secrets: 'https://secretmanager.googleapis.com',
+  verify: 'https://www.google.com/recaptcha/api/siteverify',
+};
+const ENTRIES = 'Waitlist';
+const CHECK = 'Service check';
+const KEY_NAME = 'recaptcha-secret'; // the reCAPTCHA secret key lives in Secret Manager under this name
+const KEY_FOR_MS = 10 * 60_000;
+const MAX_BYTES = 20_000;
+const PER_ADDRESS = 5; // entries one address may send...
+const WINDOW_MS = 10 * 60_000; // ...in this long
+const CHECK_EVERY_MS = 10 * 60_000;
+
+// Every field the form may send, in the order of the Sheet's columns.
+const text = (max, required = false) => ({ max, required });
+const oneOf = (...allowed) => ({ allowed, required: true });
+const FIELDS = {
+  first: { ...text(80, true), title: 'First name' },
+  last: { ...text(80, true), title: 'Last name' },
+  email: { ...text(200, true), title: 'Email', pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
+  phone: { ...text(40), title: 'Phone' },
+  reach: { ...oneOf('email', 'call', 'text'), title: 'Best way to reach' },
+  therapist: { ...text(80), title: 'Would like to see', pattern: /^[a-z0-9-]*$/ },
+  type: { ...text(80), title: 'Type of therapy' },
+  where: { ...oneOf('online', 'office', 'either'), title: 'How to meet' },
+  lang: { ...oneOf('en', 'es', 'fa', 'ur'), title: 'Language' },
+  pay: { ...text(80, true), title: 'Insurance provider' },
+  member: { ...text(60), title: 'Member ID' },
+  dob: { ...text(10), title: 'Date of birth', pattern: /^(\d{4}-\d{2}-\d{2})?$/ },
+  note: { ...text(2000), title: 'How can we help' },
+  heard: { ...text(80), title: 'Heard about us' },
+};
+const HEADER = ['Received', ...Object.values(FIELDS).map((f) => f.title), 'News and updates'];
+
+function readEntry(body) {
+  const row = [];
+  for (const [name, f] of Object.entries(FIELDS)) {
+    const v = body[name] == null ? '' : body[name];
+    if (typeof v !== 'string') return { problem: name };
+    const s = v.trim();
+    if (!s && f.required) return { problem: name };
+    if (s.length > f.max) return { problem: name };
+    if (f.allowed && !f.allowed.includes(s)) return { problem: name };
+    if (f.pattern && !f.pattern.test(s)) return { problem: name };
+    row.push(s);
+  }
+  return { row: [new Date().toISOString(), ...row, body.news === true ? 'Yes' : 'No'] };
+}
+
+export function createApp(config, replaceForTests = {}) {
+  const G = { ...GOOGLE, ...replaceForTests };
+  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map() };
+
+  async function token() {
+    if (state.token && Date.now() < state.tokenUntil) return state.token;
+    const r = await fetch(G.token, { headers: { 'Metadata-Flavor': 'Google' } });
+    if (!r.ok) throw new Error(`could not get this service's own Google sign-in (${r.status})`);
+    const j = await r.json();
+    state.token = j.access_token;
+    state.tokenUntil = Date.now() + Math.max(0, (j.expires_in || 60) - 60) * 1000;
+    return state.token;
+  }
+  // The reCAPTCHA secret key is read from Secret Manager in this same project. It is never a plain setting.
+  // No secret by that name: the spam check is off. A secret that cannot be read: entries are refused until it is fixed.
+  async function key() {
+    if (Date.now() < state.keyUntil) return state.key;
+    try {
+      if (!state.project) state.project = (await (await fetch(G.project, { headers: { 'Metadata-Flavor': 'Google' } })).text()).trim();
+      const r = await fetch(`${G.secrets}/v1/projects/${state.project}/secrets/${KEY_NAME}/versions/latest:access`, { headers: { authorization: `Bearer ${await token()}` } });
+      if (r.status === 404) [state.key, state.captcha] = ['', 'off'];
+      else if (!r.ok) throw new Error(`Secret Manager answered ${r.status}`);
+      else [state.key, state.captcha] = [Buffer.from((await r.json()).payload.data, 'base64').toString('utf8').trim(), 'on'];
+    } catch (e) {
+      [state.key, state.captcha] = ['', 'failing'];
+      console.error(`The reCAPTCHA key could not be read: ${e.message}`);
+    }
+    state.keyUntil = Date.now() + KEY_FOR_MS;
+    return state.key;
+  }
+  async function sheets(method, path, body) {
+    const r = await fetch(`${G.sheets}/v4/spreadsheets/${encodeURIComponent(config.sheetId)}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${await token()}`, 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    // Only the status is kept. Google's reply can echo what was sent, so it is never logged.
+    if (!r.ok) throw new Error(`Google Sheets answered ${r.status}`);
+    return r.json();
+  }
+  const range = (tab, cells) => `/values/${encodeURIComponent(`'${tab}'!${cells}`)}`;
+
+  // Make sure both tabs exist and the entries tab has its header row. Runs once per start.
+  async function getReady() {
+    if (state.ready) return;
+    const have = (await sheets('GET', '?fields=sheets.properties.title')).sheets.map((s) => s.properties.title);
+    const missing = [ENTRIES, CHECK].filter((t) => !have.includes(t));
+    if (missing.length) await sheets('POST', ':batchUpdate', { requests: missing.map((title) => ({ addSheet: { properties: { title } } })) });
+    const top = await sheets('GET', range(ENTRIES, 'A1:A1'));
+    if (!top.values) await sheets('PUT', `${range(ENTRIES, 'A1')}?valueInputOption=RAW`, { values: [HEADER] });
+    state.ready = true;
+  }
+  // RAW means a value such as "=SUM(...)" is stored as text and never runs as a formula.
+  async function addRow(row) {
+    await getReady();
+    await sheets('POST', `${range(ENTRIES, 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { values: [row] });
+  }
+  // Proves the whole path to the Sheet works by writing the time into one cell on its own tab.
+  async function check() {
+    state.lastCheck = new Date().toISOString();
+    try {
+      if (!config.sheetId) throw new Error('no Sheet is set');
+      await getReady();
+      await sheets('PUT', `${range(CHECK, 'A1:B1')}?valueInputOption=RAW`, { values: [['Last check by the form service', state.lastCheck]] });
+      state.lastCheckOk = true;
+    } catch (e) {
+      state.lastCheckOk = false;
+      state.ready = false;
+      console.error(`Check failed: ${e.message}`);
+    }
+  }
+  async function status() {
+    if (!state.lastCheck || Date.now() - Date.parse(state.lastCheck) > CHECK_EVERY_MS) await check();
+    const hourAgo = Date.now() - 3_600_000;
+    state.failures = state.failures.filter((t) => t > hourAgo);
+    await key();
+    const captcha = state.captcha;
+    const stateWord = !state.lastCheckOk ? 'down' : state.failures.length || captcha === 'failing' ? 'degraded' : 'working';
+    return {
+      state: stateWord,
+      sheet: !config.sheetId ? 'not set up' : state.lastCheckOk ? 'ok' : 'failing',
+      captcha,
+      last_check: state.lastCheck,
+      failed_saves_last_hour: state.failures.length,
+      version: VERSION,
+    };
+  }
+
+  async function human(tokenFromPage) {
+    const secret = await key();
+    if (state.captcha === 'off') return true;
+    if (!secret) return false;
+    if (typeof tokenFromPage !== 'string' || !tokenFromPage || tokenFromPage.length > 4000) return false;
+    // Google gets the one-time token and the key. It is not sent the entry or the visitor's address.
+    const r = await fetch(G.verify, { method: 'POST', body: new URLSearchParams({ secret, response: tokenFromPage }) });
+    const j = await r.json();
+    if ((j['error-codes'] || []).some((c) => c.includes('input-secret'))) state.captcha = 'failing';
+    return j.success === true && (typeof j.score !== 'number' || j.score >= config.recaptchaMinScore);
+  }
+  function tooMany(address) {
+    const now = Date.now();
+    const recent = (state.sent.get(address) || []).filter((t) => now - t < WINDOW_MS);
+    if (state.sent.size > 5000) state.sent.clear();
+    if (recent.length >= PER_ADDRESS) return state.sent.set(address, recent), true;
+    return state.sent.set(address, [...recent, now]), false;
+  }
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let size = 0;
+      const parts = [];
+      req.on('data', (c) => {
+        size += c.length;
+        if (size > MAX_BYTES) return reject(Object.assign(new Error('too big'), { tooBig: true }));
+        parts.push(c);
+      });
+      req.on('end', () => resolve(Buffer.concat(parts).toString('utf8')));
+      req.on('error', reject);
+    });
+  }
+
+  return http.createServer(async (req, res) => {
+    const origin = (req.headers.origin || '').replace(/\/$/, '');
+    const path = new URL(req.url, 'http://x').pathname;
+    const send = (code, body, headers = {}) => {
+      res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      if (path === '/status' && req.method === 'GET') return send(200, await status(), { 'access-control-allow-origin': '*' });
+      if (path !== '/submit') return send(404, { ok: false, error: 'Nothing is at this address.' });
+
+      // Browsers only. A page on any other website is refused before anything is read.
+      if (!origin || !config.allowedOrigins.includes(origin)) return send(403, { ok: false, error: 'This form only accepts entries from its own website. Nothing was saved.' });
+      const cors = { 'access-control-allow-origin': origin, vary: 'Origin' };
+      if (req.method === 'OPTIONS') return send(204, {}, { ...cors, 'access-control-allow-methods': 'POST', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '600' });
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'Send the form with POST. Nothing was saved.' }, cors);
+
+      const address = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+      if (tooMany(address)) return send(429, { ok: false, error: 'Too many entries from this connection. Please wait a few minutes. Nothing was saved.' }, cors);
+
+      let body;
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch (e) {
+        return send(e.tooBig ? 413 : 400, { ok: false, error: e.tooBig ? 'That entry is too long. Nothing was saved.' : 'The form could not be read. Nothing was saved.' }, cors);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return send(400, { ok: false, error: 'The form could not be read. Nothing was saved.' }, cors);
+
+      // The hidden field people never see. A program that fills it in is told "ok" and nothing is saved.
+      if (body.company) return send(200, { ok: true }, cors);
+
+      const entry = readEntry(body);
+      if (entry.problem) return send(400, { ok: false, error: 'One of the answers is missing or not in the expected form. Nothing was saved.', field: entry.problem }, cors);
+      if (!(await human(body.token))) return send(400, { ok: false, error: 'The spam check did not pass. Please try again. Nothing was saved.' }, cors);
+
+      try {
+        await addRow(entry.row);
+      } catch (e) {
+        state.failures.push(Date.now());
+        state.ready = false;
+        console.error(`An entry could not be saved: ${e.message}`);
+        return send(502, { ok: false, error: 'The entry could not be saved. Nothing was saved.' }, cors);
+      }
+      return send(200, { ok: true }, cors);
+    } catch (e) {
+      console.error(`Unexpected problem: ${e.message}`);
+      return send(500, { ok: false, error: 'Something went wrong. Nothing was saved.' });
+    }
+  });
+}

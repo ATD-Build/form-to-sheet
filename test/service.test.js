@@ -1,0 +1,176 @@
+// Runs the service against a pretend Google on this computer. Every entry here is made up.
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createApp } from '../server.js';
+
+const SITE = 'https://example-practice.test';
+const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false };
+let google, googleUrl;
+const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${s.address().port}`)));
+
+before(async () => {
+  google = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const url = decodeURIComponent(req.url);
+      const json = (code, b) => (res.writeHead(code, { 'content-type': 'application/json' }), res.end(JSON.stringify(b)));
+      if (url.startsWith('/project')) return res.end('pretend-project');
+      if (url.startsWith('/v1/projects/pretend-project/secrets/recaptcha-secret/')) return fake.keyDenied ? json(403, {}) : fake.key === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.key).toString('base64') } });
+      if (url.startsWith('/token')) return json(200, { access_token: 'pretend', expires_in: 3600 });
+      if (url.startsWith('/verify')) return json(200, fake.badSecret ? { success: false, 'error-codes': ['invalid-input-secret'] } : { success: fake.human, score: fake.human ? 0.9 : 0.1 });
+      fake.calls.push(`${req.method} ${url}`);
+      if (fake.fail) return json(500, { error: 'pretend outage' });
+      const body = raw ? JSON.parse(raw) : null;
+      if (url.includes(':batchUpdate')) return body.requests.forEach((q) => fake.tabs.push(q.addSheet.properties.title)), json(200, {});
+      if (url.includes(':append')) return fake.rows.push(body.values[0]), json(200, {});
+      if (url.includes('/values/') && req.method === 'PUT') return (fake.cells[url.split('/values/')[1].split('?')[0]] = body.values[0]), json(200, {});
+      if (url.includes('/values/')) return json(200, fake.cells["'Waitlist'!A1"] ? { values: [['Received']] } : {});
+      return json(200, { sheets: fake.tabs.map((title) => ({ properties: { title } })) });
+    });
+  });
+  googleUrl = await listen(google);
+});
+after(() => google.close());
+beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false }));
+
+async function start(extra = {}) {
+  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
+  const url = await listen(app);
+  return { url, stop: () => app.close() };
+}
+const good = () => ({ first: 'Test', last: 'Person', email: 'test@example.com', reach: 'email', where: 'online', lang: 'en', pay: 'Medicaid', note: 'Made-up entry.', news: true });
+const post = (url, body, origin = SITE, raw) => fetch(`${url}/submit`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: raw || JSON.stringify(body) });
+
+test('a good entry becomes one row, under a header row, on tabs the service made itself', async () => {
+  const s = await start();
+  const r = await post(s.url, { ...good(), therapist: 'lauren-rose' });
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true });
+  assert.deepEqual(fake.tabs, ['Sheet1', 'Waitlist', 'Service check']);
+  assert.equal(fake.cells["'Waitlist'!A1"][1], 'First name');
+  assert.equal(fake.rows.length, 1);
+  assert.deepEqual(fake.rows[0].slice(1), ['Test', 'Person', 'test@example.com', '', 'email', 'lauren-rose', '', 'online', 'en', 'Medicaid', '', '', 'Made-up entry.', '', 'Yes']);
+  assert.equal(fake.rows[0].length, fake.cells["'Waitlist'!A1"].length);
+  s.stop();
+});
+
+test('entries are stored as plain text, so a formula cannot run', async () => {
+  const s = await start();
+  await post(s.url, { ...good(), note: '=IMPORTXML("http://x","//a")' });
+  assert.ok(fake.calls.some((c) => c.includes(':append') && c.includes('valueInputOption=RAW')));
+  s.stop();
+});
+
+test('another website is refused and nothing is saved', async () => {
+  const s = await start();
+  for (const origin of ['https://somewhere-else.test', '']) {
+    const r = await fetch(`${s.url}/submit`, { method: 'POST', headers: origin ? { origin } : {}, body: JSON.stringify(good()) });
+    assert.equal(r.status, 403);
+  }
+  assert.equal(fake.rows.length, 0);
+  s.stop();
+});
+
+test('the hidden trap field: told ok, nothing saved', async () => {
+  const s = await start();
+  const r = await post(s.url, { ...good(), company: 'Spam Inc' });
+  assert.equal(r.status, 200);
+  assert.equal(fake.rows.length, 0);
+  s.stop();
+});
+
+test('missing, malformed and oversized answers are refused', async () => {
+  const s = await start({ allowedOrigins: [SITE] });
+  const bad = [{ ...good(), email: 'not-an-email' }, { ...good(), first: '' }, { ...good(), lang: 'xx' }, { ...good(), dob: 'yesterday' }, { ...good(), first: { a: 1 } }];
+  for (const b of bad.slice(0, 4)) assert.equal((await post(s.url, b)).status, 400);
+  s.stop();
+  const t = await start();
+  assert.equal((await post(t.url, bad[4])).status, 400);
+  assert.equal((await post(t.url, null, SITE, '{not json')).status, 400);
+  assert.equal((await post(t.url, { ...good(), note: 'x'.repeat(30_000) })).status, 413);
+  assert.equal(fake.rows.length, 0);
+  t.stop();
+});
+
+test('one connection is slowed down after five entries', async () => {
+  const s = await start();
+  const codes = [];
+  for (let i = 0; i < 6; i++) codes.push((await post(s.url, good())).status);
+  assert.deepEqual(codes, [200, 200, 200, 200, 200, 429]);
+  assert.equal(fake.rows.length, 5);
+  s.stop();
+});
+
+test('the spam check: a failed check saves nothing, a passed one saves', async () => {
+  fake.key = 'pretend-secret';
+  const s = await start();
+  assert.equal((await post(s.url, good())).status, 400); // no token from the page
+  fake.human = false;
+  assert.equal((await post(s.url, { ...good(), token: 'tok' })).status, 400);
+  assert.equal(fake.rows.length, 0);
+  fake.human = true;
+  assert.equal((await post(s.url, { ...good(), token: 'tok' })).status, 200);
+  assert.equal(fake.rows.length, 1);
+  s.stop();
+});
+
+test('status says working, and holds nothing a visitor typed', async () => {
+  const s = await start();
+  await post(s.url, good());
+  const r = await fetch(`${s.url}/status`);
+  const j = await r.json();
+  assert.equal(j.state, 'working');
+  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'failed_saves_last_hour', 'last_check', 'sheet', 'state', 'version']);
+  assert.ok(!/Test|Person|example\.com|Made-up/.test(JSON.stringify(j)));
+  assert.equal(fake.cells["'Service check'!A1:B1"][0], 'Last check by the form service');
+  s.stop();
+});
+
+test('when the Sheet cannot be reached: the visitor is told, and status says down', async () => {
+  const s = await start();
+  fake.fail = true;
+  const r = await post(s.url, good());
+  assert.equal(r.status, 502);
+  assert.match((await r.json()).error, /Nothing was saved/);
+  const j = await (await fetch(`${s.url}/status`)).json();
+  assert.equal(j.state, 'down');
+  assert.equal(j.sheet, 'failing');
+  assert.equal(j.failed_saves_last_hour, 1);
+  s.stop();
+});
+
+test('a wrong spam-check key shows up in status', async () => {
+  fake.key = 'wrong';
+  fake.badSecret = true;
+  const s = await start();
+  await post(s.url, { ...good(), token: 'tok' });
+  const j = await (await fetch(`${s.url}/status`)).json();
+  assert.equal(j.captcha, 'failing');
+  assert.equal(j.state, 'degraded');
+  s.stop();
+});
+
+test('there is no way to read entries back', async () => {
+  const s = await start();
+  await post(s.url, good());
+  for (const p of ['/', '/submit', '/entries', '/export']) {
+    const r = await fetch(`${s.url}${p}`, { headers: { origin: SITE } });
+    assert.ok([404, 405].includes(r.status));
+    assert.ok(!/Person|example\.com/.test(await r.text()));
+  }
+  assert.ok(!fake.calls.some((c) => c.startsWith('GET') && /A1:[B-Z]|A2|:append/.test(c)), 'the service never asks Google for stored entries');
+  s.stop();
+});
+
+test('a reCAPTCHA key that cannot be read: entries are refused and status says so', async () => {
+  fake.keyDenied = true;
+  const s = await start();
+  assert.equal((await post(s.url, { ...good(), token: 'tok' })).status, 400);
+  assert.equal(fake.rows.length, 0);
+  const j = await (await fetch(`${s.url}/status`)).json();
+  assert.equal(j.captcha, 'failing');
+  assert.equal(j.state, 'degraded');
+  s.stop();
+});

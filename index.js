@@ -1,0 +1,11 @@
+// Starts the service with settings from the environment. Nothing here can be pointed at another place to send entries:
+// Google's addresses are fixed in server.js and only the tests replace them.
+import { createApp } from './server.js';
+
+const app = createApp({
+  sheetId: process.env.SHEET_ID || '',
+  allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean),
+  recaptchaMinScore: Number(process.env.RECAPTCHA_MIN_SCORE || 0.5),
+});
+const port = parseInt(process.env.PORT, 10) || 8080;
+app.listen(port, () => console.log(`form-to-sheet is listening on port ${port}`));
