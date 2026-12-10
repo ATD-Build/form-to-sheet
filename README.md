@@ -41,9 +41,15 @@ The reCAPTCHA secret key is not a setting. It is kept in Secret Manager, in the 
    and choose **Review and Accept** under the HIPAA Business Associate Addendum. In the Workspace Admin console,
    open **Account settings > Legal and compliance**. The service cannot check this for you.
 2. Make a Google Sheet for the entries.
-3. Click the button below and answer its two questions.
+3. Open Cloud Shell with the link below, tick **Trust repo**, and click **Authorize** when asked.
 
-   [![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run/?git_repo=https://github.com/ATD-Build/form-to-sheet.git)
+   https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/ATD-Build/form-to-sheet.git&shellonly=true
+
+   Then type this and press Enter. It asks three questions.
+
+   ```bash
+   ./install.sh
+   ```
 
 4. Share the Sheet, as Editor, with the service's Google identity. It looks like
    `waitlist-form@YOUR-PROJECT.iam.gserviceaccount.com`. The install prints the exact address.
