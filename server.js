@@ -22,6 +22,7 @@ const MAX_BYTES = 20_000;
 const PER_ADDRESS = 5; // entries one address may send...
 const WINDOW_MS = 10 * 60_000; // ...in this long
 const CHECK_EVERY_MS = 10 * 60_000;
+const RECHECK_AFTER_FAILING_MS = 30_000; // look again sooner while something is wrong
 
 // Every field the form may send, in the order of the Sheet's columns.
 const text = (max, required = false) => ({ max, required });
@@ -131,7 +132,8 @@ export function createApp(config, replaceForTests = {}) {
     }
   }
   async function status() {
-    if (!state.lastCheck || Date.now() - Date.parse(state.lastCheck) > CHECK_EVERY_MS) await check();
+    const wait = state.lastCheckOk ? CHECK_EVERY_MS : RECHECK_AFTER_FAILING_MS;
+    if (!state.lastCheck || Date.now() - Date.parse(state.lastCheck) > wait) await check();
     const hourAgo = Date.now() - 3_600_000;
     state.failures = state.failures.filter((t) => t > hourAgo);
     await key();
@@ -216,6 +218,8 @@ export function createApp(config, replaceForTests = {}) {
 
       try {
         await addRow(entry.row);
+        // A saved entry proves the path to the Sheet works, the same as a check does.
+        [state.lastCheck, state.lastCheckOk] = [new Date().toISOString(), true];
       } catch (e) {
         state.failures.push(Date.now());
         state.ready = false;

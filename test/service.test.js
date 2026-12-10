@@ -118,6 +118,7 @@ test('the spam check: a failed check saves nothing, a passed one saves', async (
 
 test('status says working, and holds nothing a visitor typed', async () => {
   const s = await start();
+  await fetch(`${s.url}/status`); // the first status call runs the check that writes to the Sheet
   await post(s.url, good());
   const r = await fetch(`${s.url}/status`);
   const j = await r.json();
@@ -172,5 +173,17 @@ test('a reCAPTCHA key that cannot be read: entries are refused and status says s
   const j = await (await fetch(`${s.url}/status`)).json();
   assert.equal(j.captcha, 'failing');
   assert.equal(j.state, 'degraded');
+  s.stop();
+});
+
+test('status recovers as soon as an entry is saved after a failure', async () => {
+  const s = await start();
+  fake.fail = true;
+  assert.equal((await (await fetch(`${s.url}/status`)).json()).state, 'down');
+  fake.fail = false;
+  assert.equal((await post(s.url, good())).status, 200);
+  const j = await (await fetch(`${s.url}/status`)).json();
+  assert.equal(j.sheet, 'ok');
+  assert.equal(j.state, 'working');
   s.stop();
 });
