@@ -5,7 +5,7 @@ import http from 'node:http';
 import { createApp } from '../server.js';
 
 const SITE = 'https://example-practice.test';
-const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false };
+const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false };
 let google, googleUrl;
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${s.address().port}`)));
 
@@ -16,6 +16,7 @@ before(async () => {
     req.on('end', () => {
       const url = decodeURIComponent(req.url);
       const json = (code, b) => (res.writeHead(code, { 'content-type': 'application/json' }), res.end(JSON.stringify(b)));
+      if (url.startsWith('/spreadsheets/d/')) return fake.open ? json(200, {}) : json(401, {});
       if (url.startsWith('/project')) return res.end('pretend-project');
       if (url.startsWith('/v1/projects/pretend-project/secrets/recaptcha-secret/')) return fake.keyDenied ? json(403, {}) : fake.key === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.key).toString('base64') } });
       if (url.startsWith('/token')) return json(200, { access_token: 'pretend', expires_in: 3600 });
@@ -33,10 +34,10 @@ before(async () => {
   googleUrl = await listen(google);
 });
 after(() => google.close());
-beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false }));
+beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false }));
 
 async function start(extra = {}) {
-  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
+  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
   const url = await listen(app);
   return { url, stop: () => app.close() };
 }
@@ -123,7 +124,7 @@ test('status says working, and holds nothing a visitor typed', async () => {
   const r = await fetch(`${s.url}/status`);
   const j = await r.json();
   assert.equal(j.state, 'working');
-  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'failed_saves_last_hour', 'last_check', 'sheet', 'state', 'version']);
+  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'failed_saves_last_hour', 'last_check', 'sheet', 'sheet_sharing', 'state', 'version']);
   assert.ok(!/Test|Person|example\.com|Made-up/.test(JSON.stringify(j)));
   assert.equal(fake.cells["'Service check'!A1:B1"][0], 'Last check by the form service');
   s.stop();
@@ -185,5 +186,35 @@ test('status recovers as soon as an entry is saved after a failure', async () =>
   const j = await (await fetch(`${s.url}/status`)).json();
   assert.equal(j.sheet, 'ok');
   assert.equal(j.state, 'working');
+  s.stop();
+});
+
+test('a Sheet opened to anyone with the link: status warns, entries are refused, and it recovers when fixed', async () => {
+  const s = await start();
+  assert.equal((await (await fetch(`${s.url}/status`)).json()).sheet_sharing, 'private');
+  assert.equal((await post(s.url, good())).status, 200);
+  fake.open = true;
+  await new Promise((r) => setTimeout(r, 5));
+  // The next entry is only refused once the service looks again, so force a fresh look the way a restart would.
+  const t2 = await start();
+  const r = await post(t2.url, good());
+  assert.equal(r.status, 503);
+  assert.match((await r.json()).error, /Nothing was saved/);
+  const j = await (await fetch(`${t2.url}/status`)).json();
+  assert.equal(j.state, 'down');
+  assert.equal(j.sheet_sharing, 'public');
+  assert.match(j.warning, /anyone with the link/);
+  assert.equal(fake.rows.length, 1);
+  fake.open = false;
+  assert.equal((await post(t2.url, good())).status, 200);
+  assert.equal(fake.rows.length, 2);
+  s.stop(); t2.stop();
+});
+
+test('Open waitlist forwards to the Sheet and shows nothing itself', async () => {
+  const s = await start();
+  const r = await fetch(`${s.url}/open`, { redirect: 'manual' });
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get('location'), 'https://docs.google.com/spreadsheets/d/pretend-sheet/edit');
   s.stop();
 });

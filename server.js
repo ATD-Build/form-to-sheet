@@ -12,6 +12,7 @@ const GOOGLE = {
   token: 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token?scopes=https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/cloud-platform',
   project: 'http://metadata.google.internal/computeMetadata/v1/project/project-id',
   secrets: 'https://secretmanager.googleapis.com',
+  docs: 'https://docs.google.com',
   verify: 'https://www.google.com/recaptcha/api/siteverify',
 };
 const ENTRIES = 'Waitlist';
@@ -62,7 +63,7 @@ function readEntry(body) {
 
 export function createApp(config, replaceForTests = {}) {
   const G = { ...GOOGLE, ...replaceForTests };
-  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map() };
+  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map() };
 
   async function token() {
     if (state.token && Date.now() < state.tokenUntil) return state.token;
@@ -117,6 +118,20 @@ export function createApp(config, replaceForTests = {}) {
     await getReady();
     await sheets('POST', `${range(ENTRIES, 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { values: [row] });
   }
+  // Asks Google for the Sheet the way a stranger would: signed out. If Google hands anything over, the Sheet
+  // has been opened to "anyone with the link", which must never happen to a list of people seeking care.
+  async function sharing() {
+    try {
+      const r = await fetch(`${G.docs}/spreadsheets/d/${encodeURIComponent(config.sheetId)}/export?format=csv&range=A1`, { redirect: 'manual' });
+      r.body?.cancel();
+      const to = r.headers.get('location') || '';
+      if ([401, 403, 404].includes(r.status) || (r.status >= 300 && r.status < 400 && to.includes('accounts.google.com'))) return 'private';
+      if (r.status === 200 || (r.status >= 300 && r.status < 400)) return 'public';
+      return 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
   // Proves the whole path to the Sheet works by writing the time into one cell on its own tab.
   async function check() {
     state.lastCheck = new Date().toISOString();
@@ -125,6 +140,8 @@ export function createApp(config, replaceForTests = {}) {
       await getReady();
       await sheets('PUT', `${range(CHECK, 'A1:B1')}?valueInputOption=RAW`, { values: [['Last check by the form service', state.lastCheck]] });
       state.lastCheckOk = true;
+      [state.sharing, state.sharingAt] = [await sharing(), Date.now()];
+      if (state.sharing === 'public') console.error('The Sheet is open to anyone with the link. Entries are being refused until that is turned off.');
     } catch (e) {
       state.lastCheckOk = false;
       state.ready = false;
@@ -132,16 +149,19 @@ export function createApp(config, replaceForTests = {}) {
     }
   }
   async function status() {
-    const wait = state.lastCheckOk ? CHECK_EVERY_MS : RECHECK_AFTER_FAILING_MS;
+    const wait = state.lastCheckOk && state.sharing !== 'public' ? CHECK_EVERY_MS : RECHECK_AFTER_FAILING_MS;
     if (!state.lastCheck || Date.now() - Date.parse(state.lastCheck) > wait) await check();
     const hourAgo = Date.now() - 3_600_000;
     state.failures = state.failures.filter((t) => t > hourAgo);
     await key();
     const captcha = state.captcha;
-    const stateWord = !state.lastCheckOk ? 'down' : state.failures.length || captcha === 'failing' ? 'degraded' : 'working';
+    const exposed = state.sharing === 'public';
+    const stateWord = !state.lastCheckOk || exposed ? 'down' : state.failures.length || captcha === 'failing' ? 'degraded' : 'working';
     return {
       state: stateWord,
       sheet: !config.sheetId ? 'not set up' : state.lastCheckOk ? 'ok' : 'failing',
+      sheet_sharing: state.sharing,
+      ...(exposed ? { warning: 'The Sheet is open to anyone with the link. Turn that off in the Sheet under Share > General access > Restricted. The form refuses entries until it is off.' } : {}),
       captcha,
       last_check: state.lastCheck,
       failed_saves_last_hour: state.failures.length,
@@ -190,6 +210,12 @@ export function createApp(config, replaceForTests = {}) {
     };
     try {
       if (path === '/status' && req.method === 'GET') return send(200, await status(), { 'access-control-allow-origin': '*' });
+      // "Open waitlist": forwards to the Sheet. Google decides who may see it; anyone without access gets "You need access".
+      if (path === '/open' && req.method === 'GET') {
+        if (!config.sheetId) return send(404, { ok: false, error: 'No Sheet is set up yet.' });
+        res.writeHead(302, { location: `${GOOGLE.docs}/spreadsheets/d/${encodeURIComponent(config.sheetId)}/edit`, 'cache-control': 'no-store' });
+        return res.end();
+      }
       if (path !== '/submit') return send(404, { ok: false, error: 'Nothing is at this address.' });
 
       // Browsers only. A page on any other website is refused before anything is read.
@@ -216,6 +242,8 @@ export function createApp(config, replaceForTests = {}) {
       if (entry.problem) return send(400, { ok: false, error: 'One of the answers is missing or not in the expected form. Nothing was saved.', field: entry.problem }, cors);
       if (!(await human(body.token))) return send(400, { ok: false, error: 'The spam check did not pass. Please try again. Nothing was saved.' }, cors);
 
+      if (state.sharing !== 'private' || Date.now() - state.sharingAt > CHECK_EVERY_MS) [state.sharing, state.sharingAt] = [await sharing(), Date.now()];
+      if (state.sharing === 'public') return send(503, { ok: false, error: 'The form is paused for a safety check on our side. Nothing was saved.' }, cors);
       try {
         await addRow(entry.row);
         // A saved entry proves the path to the Sheet works, the same as a check does.
