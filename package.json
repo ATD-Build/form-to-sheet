@@ -1,6 +1,6 @@
 {
   "name": "form-to-sheet",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Receives a website form and adds each entry as a row in a Google Sheet. Runs in the Google Cloud project of whoever owns the Sheet.",
   "private": true,
   "type": "module",
