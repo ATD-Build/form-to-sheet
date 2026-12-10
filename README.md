@@ -25,6 +25,8 @@ The website can describe its own forms, and each gets its own tab in the same Sh
 - If the website's list cannot be read, the last good list is used. With none, the form is refused and the visitor is told nothing was saved.
 - `POST /submit` (no id) is still the built-in waitlist form.
 
+If the website is served under a path, give the allowed website address with that path, for example `https://review.example.com/pre/a-practice`. Entries are still matched on the part before the path, and the list is read from under the path.
+
 The list is read from `<your website>/forms.json`. Set `FORMS_URL` only if it lives somewhere else.
 
 ## How it protects the form

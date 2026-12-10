@@ -27,6 +27,7 @@ before(async () => {
       const url = decodeURIComponent(req.url);
       const json = (code, b) => (res.writeHead(code, { 'content-type': 'application/json' }), res.end(JSON.stringify(b)));
       if (url.startsWith('/spreadsheets/d/')) return fake.open ? json(200, {}) : json(401, {});
+      if (url.startsWith('/under/a-path/forms.json')) return json(200, { forms: [{ id: 'pathed', name: 'Pathed form', fields: [{ name: 'a', label: 'A', type: 'text' }] }] });
       if (url.startsWith('/forms.json')) return fake.forms === null ? json(500, {}) : json(200, fake.forms);
       if (url.startsWith('/project')) return res.end('pretend-project');
       if (url.startsWith('/v1/projects/pretend-project/secrets/recaptcha-secret/')) return fake.keyDenied ? json(403, {}) : fake.key === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.key).toString('base64') } });
@@ -284,4 +285,16 @@ test('a list of forms with bad parts: the bad parts are left out', async () => {
   assert.equal((await send(s.url, 'fine', { b: 'Made up' })).status, 200);
   assert.deepEqual(fake.cells["'Fine form'!A1"], ['Received', 'B']);
   s.stop();
+});
+
+test('a website served under a path: entries are matched on its address, and its forms are read from under the path', async () => {
+  const origin = googleUrl; // the pretend website here is the pretend Google's own address
+  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE, `${origin}/under/a-path/`], recaptchaMinScore: 0.5 }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
+  const url = await listen(app);
+  const r = await fetch(`${url}/submit/pathed`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ a: 'Made up' }) });
+  assert.equal(r.status, 200);
+  assert.deepEqual(fake.cells["'Pathed form'!A1"], ['Received', 'A']);
+  const no = await fetch(`${url}/submit/pathed`, { method: 'POST', headers: { origin: 'https://elsewhere.test', 'content-type': 'application/json' }, body: JSON.stringify({ a: 'x' }) });
+  assert.equal(no.status, 403);
+  app.close();
 });

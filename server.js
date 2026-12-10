@@ -118,6 +118,11 @@ function readEntry(body) {
 
 export function createApp(config, replaceForTests = {}) {
   const G = { ...GOOGLE, ...replaceForTests };
+  // An allowed website may be given with a path (https://review.example.com/pre/a-practice) when the site is
+  // served under that path. Browsers only ever send the part before the path, so that is what entries are
+  // matched on; the path says where that site's /forms.json is.
+  const sites = config.allowedOrigins.map((a) => { try { const u = new URL(a); return { origin: u.origin, base: (u.origin + u.pathname).replace(/\/+$/, '') }; } catch { return null; } }).filter(Boolean);
+  const allowed = new Set(sites.map((x) => x.origin));
   const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map(), forms: new Map() };
 
   async function token() {
@@ -173,19 +178,26 @@ export function createApp(config, replaceForTests = {}) {
   async function formsOf(origin) {
     const had = state.forms.get(origin);
     if (had && Date.now() < had.until) return had.forms;
-    try {
-      const r = await fetch(G.forms || config.formsUrl || `${origin}/forms.json`, { redirect: 'error', signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });
-      if (!r.ok) throw new Error(`the website answered ${r.status}`);
-      const raw = await r.text();
-      if (raw.length > FORMS_MAX_BYTES) throw new Error('the list is too long');
-      const forms = readForms(JSON.parse(raw));
-      state.forms.set(origin, { forms, until: Date.now() + FORMS_FOR_MS });
-      return forms;
-    } catch (e) {
-      console.error(`The website's list of forms could not be read: ${e.message}`);
-      if (had) return (had.until = Date.now() + RECHECK_AFTER_FAILING_MS), had.forms;
-      return null;
+    // One address can hold more than one site, each under its own path. Their lists are read together.
+    const places = G.forms ? [G.forms] : config.formsUrl ? [config.formsUrl] : sites.filter((x) => x.origin === origin).map((x) => `${x.base}/forms.json`);
+    const forms = new Map();
+    let read = 0;
+    for (const place of places) {
+      try {
+        const r = await fetch(place, { redirect: 'error', signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });
+        if (!r.ok) throw new Error(`the website answered ${r.status}`);
+        const raw = await r.text();
+        if (raw.length > FORMS_MAX_BYTES) throw new Error('the list is too long');
+        for (const [id, f] of readForms(JSON.parse(raw))) if (!forms.has(id)) forms.set(id, f);
+        read++;
+      } catch (e) {
+        console.error(`A website's list of forms could not be read: ${e.message}`);
+      }
     }
+    if (read === places.length && read) return state.forms.set(origin, { forms, until: Date.now() + FORMS_FOR_MS }), forms;
+    if (had) { for (const [id, f] of had.forms) if (!forms.has(id)) forms.set(id, f); }
+    if (!read && !had) return null;
+    return state.forms.set(origin, { forms, until: Date.now() + RECHECK_AFTER_FAILING_MS }), forms;
   }
   // Adds a row to a form's own tab. The tab is made if it is missing. Columns go by title: a question added later
   // gets a new column at the end, and a column someone moved in the Sheet still gets the right answer.
@@ -308,7 +320,7 @@ export function createApp(config, replaceForTests = {}) {
       if (path !== '/submit' && !/^[a-z0-9][a-z0-9-]{0,59}$/.test(formId)) return send(404, { ok: false, error: 'Nothing is at this address.' });
 
       // Browsers only. A page on any other website is refused before anything is read.
-      if (!origin || !config.allowedOrigins.includes(origin)) return send(403, { ok: false, error: 'This form only accepts entries from its own website. Nothing was saved.' });
+      if (!origin || !allowed.has(origin)) return send(403, { ok: false, error: 'This form only accepts entries from its own website. Nothing was saved.' });
       const cors = { 'access-control-allow-origin': origin, vary: 'Origin' };
       if (req.method === 'OPTIONS') return send(204, {}, { ...cors, 'access-control-allow-methods': 'POST', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '600' });
       if (req.method !== 'POST') return send(405, { ok: false, error: 'Send the form with POST. Nothing was saved.' }, cors);
