@@ -27,6 +27,24 @@ The website can describe its own forms, and each gets its own tab in the same Sh
 
 The list is read from `<your website>/forms.json`. Set `FORMS_URL` only if it lives somewhere else.
 
+## A Sheet per form, or per therapist
+
+- A form in the list may name a Sheet of its own (`"sheet": "<Sheet id>"`). Its entries go there instead of the main Sheet.
+- One choice question per form may route entries by the answer: `"route": { "<option>": "<Sheet id>" }`. A therapist
+  waitlist uses this: each therapist can have their own continuous waitlist Sheet, and an entry that picks them goes there.
+  An option with no Sheet uses the form's Sheet, or the main one.
+- Each of those Sheets must be shared, as Editor, with the service's Google identity (`/status` shows it as
+  `service_email`). Without that the entry is refused and the visitor is told nothing was saved.
+- Every Sheet is checked the same way as the main one: if it is open to anyone with the link, its entries are refused.
+  `/status` lists the other Sheets under `other_sheets` with whether the service can write to each and how it is shared.
+
+## Telling the website a new entry is in
+
+If Secret Manager holds a secret named `site-key`, the service sends `POST <website>/api/v1/forms/notify` after each
+saved entry, with that key, so the website can email staff "a new answer is in". It sends only the form's id and, for a
+routed form, the option chosen (a therapist's name). Never an answer. With no such secret nothing is sent. A failure
+here is logged and never undoes the saved entry.
+
 ## How it protects the form
 
 - Only pages on the website addresses you list may send entries.
@@ -66,10 +84,13 @@ The reCAPTCHA secret key is not a setting. It is kept in Secret Manager, in the 
 
 4. Share the Sheet, as Editor, with the service's Google identity. It looks like
    `waitlist-form@YOUR-PROJECT.iam.gserviceaccount.com`. The install prints the exact address.
-5. For the spam check: in the Cloud console open **Security > Secret Manager**, create a secret named
-   `recaptcha-secret`, and paste your reCAPTCHA secret key as its value.
-6. Open the service's address followed by `/status`. It should say `"state":"working"`.
-7. Paste the service's address into the website's admin.
+5. For the spam check (optional; only if the website's pages load reCAPTCHA): in the Cloud console open
+   **Security > Secret Manager**, create a secret named `recaptcha-secret`, and paste your reCAPTCHA secret key as its
+   value. Leave it out if the website does not send a reCAPTCHA token, or every entry will be refused.
+6. To have staff emailed about new entries: in the website's admin make an API key with the editor role, then in
+   **Security > Secret Manager** create a secret named `site-key` and paste the key as its value.
+7. Open the service's address followed by `/status`. It should say `"state":"working"`.
+8. Paste the service's address into the website's admin.
 
 ## Checking it on your own computer
 
