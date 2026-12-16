@@ -15,7 +15,7 @@ const FORMS = () => ({ forms: [
   ] },
   { id: 'feedback', name: 'Share feedback', fields: [{ name: 'message', label: 'Feedback', type: 'long', required: true }] },
 ] });
-const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS() };
+const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS(), siteKey: null, told: [] };
 let google, googleUrl;
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${s.address().port}`)));
 
@@ -30,6 +30,9 @@ before(async () => {
       if (url.startsWith('/forms.json')) return fake.forms === null ? json(500, {}) : json(200, fake.forms);
       if (url.startsWith('/project')) return res.end('pretend-project');
       if (url.startsWith('/v1/projects/pretend-project/secrets/recaptcha-secret/')) return fake.keyDenied ? json(403, {}) : fake.key === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.key).toString('base64') } });
+      if (url.startsWith('/v1/projects/pretend-project/secrets/site-key/')) return fake.siteKey === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.siteKey).toString('base64') } });
+      if (url.startsWith('/email')) return res.end('form-to-sheet@pretend-project.iam.gserviceaccount.com');
+      if (url.startsWith('/notify')) return fake.told.push({ auth: req.headers.authorization, body: JSON.parse(raw) }), json(200, {});
       if (url.startsWith('/token')) return json(200, { access_token: 'pretend', expires_in: 3600 });
       if (url.startsWith('/verify')) return json(200, fake.badSecret ? { success: false, 'error-codes': ['invalid-input-secret'] } : { success: fake.human, score: fake.human ? 0.9 : 0.1 });
       fake.calls.push(`${req.method} ${url}`);
@@ -45,10 +48,10 @@ before(async () => {
   googleUrl = await listen(google);
 });
 after(() => google.close());
-beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS() }));
+beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS(), siteKey: null, told: [] }));
 
 async function start(extra = {}) {
-  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, forms: `${googleUrl}/forms.json`, project: `${googleUrl}/project`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
+  const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, forms: `${googleUrl}/forms.json`, project: `${googleUrl}/project`, email: `${googleUrl}/email`, notify: `${googleUrl}/notify`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify` });
   const url = await listen(app);
   return { url, stop: () => app.close() };
 }
@@ -135,7 +138,7 @@ test('status says working, and holds nothing a visitor typed', async () => {
   const r = await fetch(`${s.url}/status`);
   const j = await r.json();
   assert.equal(j.state, 'working');
-  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'failed_saves_last_hour', 'last_check', 'sheet', 'sheet_sharing', 'state', 'version']);
+  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'failed_saves_last_hour', 'last_check', 'other_sheets', 'service_email', 'sheet', 'sheet_sharing', 'state', 'version']);
   assert.ok(!/Test|Person|example\.com|Made-up/.test(JSON.stringify(j)));
   assert.equal(fake.cells["'Service check'!A1:B1"][0], 'Last check by the form service');
   s.stop();
@@ -283,5 +286,75 @@ test('a list of forms with bad parts: the bad parts are left out', async () => {
   assert.equal((await send(s.url, 'ok', { a: 'x' })).status, 404);
   assert.equal((await send(s.url, 'fine', { b: 'Made up' })).status, 200);
   assert.deepEqual(fake.cells["'Fine form'!A1"], ['Received', 'B']);
+  s.stop();
+});
+
+const ROUTED = 'Routed1Sheet_abcdefghijklmnop';
+const OWN = 'OwnSheet_abcdefghijklmnopqrstu';
+const waitlistForms = () => ({ forms: [
+  { id: 'waitlist', name: 'Therapist waitlist', fields: [
+    { name: 'name', label: 'Your name', type: 'text', required: true },
+    { name: 'therapist', label: 'Therapist', type: 'choice', required: true, options: ['Pat Example', 'Sam Example'], route: { 'Pat Example': ROUTED, 'Nobody Listed': OWN, 'Sam Example': 'not a sheet id' } },
+  ] },
+  { id: 'get-matched', name: 'Get matched', sheet: OWN, fields: [{ name: 'name', label: 'Your name', type: 'text', required: true }] },
+] });
+const postForm = (url, id, body) => fetch(`${url}/submit/${id}`, { method: 'POST', headers: { origin: SITE, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+test('a waitlist entry goes to the chosen therapist\'s own Sheet; others go to the main one', async () => {
+  fake.forms = waitlistForms();
+  const s = await start();
+  assert.equal((await postForm(s.url, 'waitlist', { name: 'Test Person', therapist: 'Pat Example' })).status, 200);
+  assert.ok(fake.calls.some((c) => c.includes(`/v4/spreadsheets/${ROUTED}/`) && c.includes(':append')), 'routed to the therapist Sheet');
+  fake.calls = [];
+  assert.equal((await postForm(s.url, 'waitlist', { name: 'Test Person', therapist: 'Sam Example' })).status, 200);
+  assert.ok(fake.calls.some((c) => c.includes('/v4/spreadsheets/pretend-sheet/') && c.includes(':append')), 'a therapist with no Sheet uses the main one');
+  assert.ok(!fake.calls.some((c) => c.includes('not a sheet id')));
+  s.stop();
+});
+
+test('a form with a Sheet of its own writes there', async () => {
+  fake.forms = waitlistForms();
+  const s = await start();
+  assert.equal((await postForm(s.url, 'get-matched', { name: 'Test Person' })).status, 200);
+  assert.ok(fake.calls.some((c) => c.includes(`/v4/spreadsheets/${OWN}/`) && c.includes(':append')));
+  s.stop();
+});
+
+test('a routed Sheet open to anyone with the link refuses the entry', async () => {
+  fake.forms = waitlistForms();
+  const s = await start();
+  await fetch(`${s.url}/status`); // the main Sheet is checked while it is private
+  fake.open = true;
+  const r = await postForm(s.url, 'waitlist', { name: 'Test Person', therapist: 'Pat Example' });
+  assert.equal(r.status, 503);
+  assert.equal(fake.rows.length, 0);
+  s.stop();
+});
+
+test('tells the website which form and therapist, never the answers, and only with a key', async () => {
+  fake.forms = waitlistForms();
+  const s = await start();
+  await postForm(s.url, 'waitlist', { name: 'Private Name', therapist: 'Pat Example' });
+  assert.equal(fake.told.length, 0, 'no key, nothing sent');
+  s.stop();
+  fake.siteKey = 'fy_pretend_key';
+  const s2 = await start();
+  await postForm(s2.url, 'waitlist', { name: 'Private Name', therapist: 'Pat Example' });
+  assert.equal(fake.told.length, 1);
+  assert.equal(fake.told[0].auth, 'Bearer fy_pretend_key');
+  assert.deepEqual(fake.told[0].body, { form: 'waitlist', therapist: 'Pat Example' });
+  await postForm(s2.url, 'get-matched', { name: 'Private Name' });
+  assert.deepEqual(fake.told[1].body, { form: 'get-matched' });
+  assert.ok(!JSON.stringify(fake.told).includes('Private Name'));
+  s2.stop();
+});
+
+test('status names the service account and the other Sheets', async () => {
+  fake.forms = waitlistForms();
+  const s = await start();
+  await postForm(s.url, 'get-matched', { name: 'Test Person' }); // reads the list of forms
+  const st = await (await fetch(`${s.url}/status?fresh=1`)).json();
+  assert.equal(st.service_email, 'form-to-sheet@pretend-project.iam.gserviceaccount.com');
+  assert.deepEqual(st.other_sheets.map((x) => x.id).sort(), [OWN, ROUTED].sort());
   s.stop();
 });

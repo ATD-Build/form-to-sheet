@@ -12,6 +12,7 @@ const GOOGLE = {
   sheets: 'https://sheets.googleapis.com',
   token: 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token?scopes=https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/cloud-platform',
   project: 'http://metadata.google.internal/computeMetadata/v1/project/project-id',
+  email: 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email',
   secrets: 'https://secretmanager.googleapis.com',
   docs: 'https://docs.google.com',
   verify: 'https://www.google.com/recaptcha/api/siteverify',
@@ -19,6 +20,7 @@ const GOOGLE = {
 const ENTRIES = 'Waitlist';
 const CHECK = 'Service check';
 const KEY_NAME = 'recaptcha-secret'; // the reCAPTCHA secret key lives in Secret Manager under this name
+const SITE_KEY_NAME = 'site-key'; // optional: the website's API key, so the service can tell the website "a new entry is in"
 const KEY_FOR_MS = 10 * 60_000;
 const MAX_BYTES = 20_000;
 const PER_ADDRESS = 5; // entries one address may send...
@@ -29,10 +31,15 @@ const FORMS_FOR_MS = 60_000; // how long the website's list of forms is trusted 
 const FORMS_MAX_BYTES = 200_000;
 const MAX_FORMS = 40;
 const MAX_FIELDS = 40;
+const MAX_ROUTES = 60;
+const SHEET_ID = /^[A-Za-z0-9_-]{20,100}$/;
 
 // ---- forms the website describes ----
-// The website publishes which forms exist and what each one asks: { forms: [{ id, name, fields: [{ name, label, type, required, options }] }] }.
+// The website publishes which forms exist and what each one asks: { forms: [{ id, name, sheet?, fields: [{ name, label, type, required, options, route? }] }] }.
 // That list holds questions only, never answers. Everything in it is checked here before it is used.
+// `sheet` sends a form's answers to a Sheet of its own instead of the main one. `route`, on a choice question, sends
+// an answer to another Sheet by what was chosen, such as one waitlist Sheet per therapist: { "<option>": "<sheet id>" }.
+// Either way the service account must have been given edit access to that Sheet; without it the entry is refused.
 const KINDS = {
   text: { max: 200 }, long: { max: 5000 }, email: { max: 200, pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ }, phone: { max: 40 },
   date: { max: 10, pattern: /^\d{4}-\d{2}-\d{2}$/ }, choice: { max: 200 }, checkbox: {},
@@ -51,10 +58,16 @@ export function readForms(j) {
       if (!label || labels.has(label) || !KINDS[q.type] || fields.some((x) => x.name === q.name)) continue;
       const options = q.type === 'choice' ? (Array.isArray(q.options) ? q.options : []).filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim().slice(0, 200)).slice(0, 60) : null;
       if (q.type === 'choice' && !options.length) continue;
+      let route = null;
+      if (q.type === 'choice' && q.route && typeof q.route === 'object' && !fields.some((x) => x.route)) {
+        route = Object.fromEntries(Object.entries(q.route).slice(0, MAX_ROUTES).filter(([o, id]) => options.includes(String(o).trim()) && typeof id === 'string' && SHEET_ID.test(id)).map(([o, id]) => [String(o).trim(), id]));
+        if (!Object.keys(route).length) route = null;
+      }
       labels.add(label);
-      fields.push({ name: q.name, label, type: q.type, required: q.required === true, options });
+      fields.push({ name: q.name, label, type: q.type, required: q.required === true, options, route });
     }
-    if (fields.length) out.set(f.id, { tab, fields });
+    const sheet = typeof f.sheet === 'string' && SHEET_ID.test(f.sheet) ? f.sheet : null;
+    if (fields.length) out.set(f.id, { tab, fields, sheet });
   }
   return out;
 }
@@ -118,7 +131,7 @@ function readEntry(body) {
 
 export function createApp(config, replaceForTests = {}) {
   const G = { ...GOOGLE, ...replaceForTests };
-  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map(), forms: new Map() };
+  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map(), forms: new Map(), email: '', siteKey: null, siteKeyUntil: 0, others: new Map() };
 
   async function token() {
     if (state.token && Date.now() < state.tokenUntil) return state.token;
@@ -131,14 +144,19 @@ export function createApp(config, replaceForTests = {}) {
   }
   // The reCAPTCHA secret key is read from Secret Manager in this same project. It is never a plain setting.
   // No secret by that name: the spam check is off. A secret that cannot be read: entries are refused until it is fixed.
+  // Reads a secret from Secret Manager in this project: its text, or null when there is no secret by that name.
+  async function secret(name) {
+    if (!state.project) state.project = (await (await fetch(G.project, { headers: { 'Metadata-Flavor': 'Google' } })).text()).trim();
+    const r = await fetch(`${G.secrets}/v1/projects/${state.project}/secrets/${name}/versions/latest:access`, { headers: { authorization: `Bearer ${await token()}` } });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`Secret Manager answered ${r.status}`);
+    return Buffer.from((await r.json()).payload.data, 'base64').toString('utf8').trim();
+  }
   async function key() {
     if (Date.now() < state.keyUntil) return state.key;
     try {
-      if (!state.project) state.project = (await (await fetch(G.project, { headers: { 'Metadata-Flavor': 'Google' } })).text()).trim();
-      const r = await fetch(`${G.secrets}/v1/projects/${state.project}/secrets/${KEY_NAME}/versions/latest:access`, { headers: { authorization: `Bearer ${await token()}` } });
-      if (r.status === 404) [state.key, state.captcha] = ['', 'off'];
-      else if (!r.ok) throw new Error(`Secret Manager answered ${r.status}`);
-      else [state.key, state.captcha] = [Buffer.from((await r.json()).payload.data, 'base64').toString('utf8').trim(), 'on'];
+      const v = await secret(KEY_NAME);
+      [state.key, state.captcha] = v === null ? ['', 'off'] : [v, 'on'];
     } catch (e) {
       [state.key, state.captcha] = ['', 'failing'];
       console.error(`The reCAPTCHA key could not be read: ${e.message}`);
@@ -146,8 +164,18 @@ export function createApp(config, replaceForTests = {}) {
     state.keyUntil = Date.now() + KEY_FOR_MS;
     return state.key;
   }
-  async function sheets(method, path, body) {
-    const r = await fetch(`${G.sheets}/v4/spreadsheets/${encodeURIComponent(config.sheetId)}${path}`, {
+  // The address of this service's own Google account, which each Sheet must be shared with. Shown on /status so the
+  // website's admin can tell staff exactly who to share a new Sheet with.
+  async function serviceEmail() {
+    if (state.email) return state.email;
+    try {
+      const r = await fetch(G.email, { headers: { 'Metadata-Flavor': 'Google' } });
+      if (r.ok) state.email = (await r.text()).trim();
+    } catch { /* not on Google Cloud */ }
+    return state.email;
+  }
+  async function sheets(method, path, body, sheetId = config.sheetId) {
+    const r = await fetch(`${G.sheets}/v4/spreadsheets/${encodeURIComponent(sheetId)}${path}`, {
       method,
       headers: { authorization: `Bearer ${await token()}`, 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
@@ -189,17 +217,42 @@ export function createApp(config, replaceForTests = {}) {
   }
   // Adds a row to a form's own tab. The tab is made if it is missing. Columns go by title: a question added later
   // gets a new column at the end, and a column someone moved in the Sheet still gets the right answer.
-  async function addAnswers(form, answers) {
-    await getReady();
-    const have = (await sheets('GET', '?fields=sheets.properties.title')).sheets.map((s) => s.properties.title);
-    if (!have.includes(form.tab)) await sheets('POST', ':batchUpdate', { requests: [{ addSheet: { properties: { title: form.tab } } }] });
-    const was = ((await sheets('GET', range(form.tab, '1:1'))).values || [[]])[0].map((c) => String(c));
+  async function addAnswers(form, answers, sheetId = config.sheetId) {
+    if (sheetId === config.sheetId) await getReady();
+    const have = (await sheets('GET', '?fields=sheets.properties.title', null, sheetId)).sheets.map((s) => s.properties.title);
+    if (!have.includes(form.tab)) await sheets('POST', ':batchUpdate', { requests: [{ addSheet: { properties: { title: form.tab } } }] }, sheetId);
+    const was = ((await sheets('GET', range(form.tab, '1:1'), null, sheetId)).values || [[]])[0].map((c) => String(c));
     const header = was.length ? [...was] : ['Received'];
     for (const f of form.fields) if (!header.includes(f.label)) header.push(f.label);
-    if (header.length !== was.length) await sheets('PUT', `${range(form.tab, 'A1')}?valueInputOption=RAW`, { values: [header] });
+    if (header.length !== was.length) await sheets('PUT', `${range(form.tab, 'A1')}?valueInputOption=RAW`, { values: [header] }, sheetId);
     const now = new Date().toISOString();
     const row = header.map((h) => (h === 'Received' ? now : answers[h] ?? ''));
-    await sheets('POST', `${range(form.tab, 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { values: [row] });
+    await sheets('POST', `${range(form.tab, 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { values: [row] }, sheetId);
+  }
+  // Which Sheet an entry goes to: the one its routed answer names, else the form's own, else the main one.
+  function target(form, answers) {
+    const q = form.fields.find((f) => f.route);
+    const chosen = q ? answers[q.label] : '';
+    if (q && chosen && q.route[chosen]) return { sheetId: q.route[chosen], routedBy: chosen };
+    return { sheetId: form.sheet || config.sheetId, routedBy: chosen || '' };
+  }
+  // Tells the website a new entry is in, so it can email staff. Only the form's id and, for a routed form, the
+  // option chosen (a therapist's name) are sent: never an answer. Needs the website's API key in Secret Manager
+  // under SITE_KEY_NAME; without it nothing is sent. A failure here never undoes the saved entry.
+  async function tellSite(origin, formId, routedBy) {
+    try {
+      if (Date.now() >= state.siteKeyUntil) [state.siteKey, state.siteKeyUntil] = [await secret(SITE_KEY_NAME), Date.now() + KEY_FOR_MS];
+      if (!state.siteKey) return;
+      const r = await fetch(G.notify || `${origin}/api/v1/forms/notify`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+        headers: { authorization: `Bearer ${state.siteKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify(routedBy ? { form: formId, therapist: routedBy } : { form: formId }),
+      });
+      r.body?.cancel();
+      if (!r.ok) console.error(`The website was not told about a new entry: it answered ${r.status}`);
+    } catch (e) {
+      console.error(`The website was not told about a new entry: ${e.message}`);
+    }
   }
   // RAW means a value such as "=SUM(...)" is stored as text and never runs as a formula.
   async function addRow(row) {
@@ -208,9 +261,9 @@ export function createApp(config, replaceForTests = {}) {
   }
   // Asks Google for the Sheet the way a stranger would: signed out. If Google hands anything over, the Sheet
   // has been opened to "anyone with the link", which must never happen to a list of people seeking care.
-  async function sharing() {
+  async function sharing(sheetId = config.sheetId) {
     try {
-      const r = await fetch(`${G.docs}/spreadsheets/d/${encodeURIComponent(config.sheetId)}/export?format=csv&range=A1`, { redirect: 'manual' });
+      const r = await fetch(`${G.docs}/spreadsheets/d/${encodeURIComponent(sheetId)}/export?format=csv&range=A1`, { redirect: 'manual' });
       r.body?.cancel();
       const to = r.headers.get('location') || '';
       if ([401, 403, 404].includes(r.status) || (r.status >= 300 && r.status < 400 && to.includes('accounts.google.com'))) return 'private';
@@ -230,10 +283,27 @@ export function createApp(config, replaceForTests = {}) {
       state.lastCheckOk = true;
       [state.sharing, state.sharingAt] = [await sharing(), Date.now()];
       if (state.sharing === 'public') console.error('The Sheet is open to anyone with the link. Entries are being refused until that is turned off.');
+      await checkOthers();
     } catch (e) {
       state.lastCheckOk = false;
       state.ready = false;
       console.error(`Check failed: ${e.message}`);
+    }
+  }
+  // The other Sheets the website's forms name: can this service write to each, and is any open to anyone with the link?
+  function otherSheets() {
+    const ids = new Set();
+    for (const { forms } of state.forms.values()) for (const f of forms.values()) {
+      if (f.sheet && f.sheet !== config.sheetId) ids.add(f.sheet);
+      for (const q of f.fields) if (q.route) for (const id of Object.values(q.route)) if (id !== config.sheetId) ids.add(id);
+    }
+    return [...ids];
+  }
+  async function checkOthers() {
+    for (const id of otherSheets()) {
+      let access = 'ok';
+      try { await sheets('GET', '?fields=properties.title', null, id); } catch { access = 'no access'; }
+      state.others.set(id, { access, sharing: await sharing(id), at: Date.now() });
     }
   }
   async function status() {
@@ -253,6 +323,8 @@ export function createApp(config, replaceForTests = {}) {
       captcha,
       last_check: state.lastCheck,
       failed_saves_last_hour: state.failures.length,
+      service_email: await serviceEmail(),
+      other_sheets: otherSheets().map((id) => ({ id, ...(state.others.get(id) ? { access: state.others.get(id).access, sharing: state.others.get(id).sharing } : { access: 'not checked yet', sharing: 'unknown' }) })),
       version: VERSION,
     };
   }
@@ -341,17 +413,28 @@ export function createApp(config, replaceForTests = {}) {
 
       if (state.sharing !== 'private' || Date.now() - state.sharingAt > CHECK_EVERY_MS) [state.sharing, state.sharingAt] = [await sharing(), Date.now()];
       if (state.sharing === 'public') return send(503, { ok: false, error: 'The form is paused for a safety check on our side. Nothing was saved.' }, cors);
+      const to = form ? target(form, entry.answers) : { sheetId: config.sheetId, routedBy: '' };
+      if (to.sheetId !== config.sheetId) {
+        const had = state.others.get(to.sheetId);
+        if (!had || had.sharing !== 'private' || Date.now() - had.at > CHECK_EVERY_MS) state.others.set(to.sheetId, { access: had?.access || 'not checked yet', sharing: await sharing(to.sheetId), at: Date.now() });
+        if (state.others.get(to.sheetId).sharing === 'public') {
+          console.error('A form\'s own Sheet is open to anyone with the link. Its entries are being refused until that is turned off.');
+          return send(503, { ok: false, error: 'The form is paused for a safety check on our side. Nothing was saved.' }, cors);
+        }
+      }
       try {
-        if (form) await addAnswers(form, entry.answers);
+        if (form) await addAnswers(form, entry.answers, to.sheetId);
         else await addRow(entry.row);
         // A saved entry proves the path to the Sheet works, the same as a check does.
         [state.lastCheck, state.lastCheckOk] = [new Date().toISOString(), true];
       } catch (e) {
         state.failures.push(Date.now());
         state.ready = false;
+        if (to.sheetId !== config.sheetId) state.others.set(to.sheetId, { ...(state.others.get(to.sheetId) || {}), access: 'no access', at: Date.now() });
         console.error(`An entry could not be saved: ${e.message}`);
         return send(502, { ok: false, error: 'The entry could not be saved. Nothing was saved.' }, cors);
       }
+      if (formId) await tellSite(origin, formId, to.routedBy && form.fields.some((f) => f.route) ? to.routedBy : '');
       return send(200, { ok: true }, cors);
     } catch (e) {
       console.error(`Unexpected problem: ${e.message}`);
