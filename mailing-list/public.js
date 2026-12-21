@@ -102,7 +102,11 @@ export function createPublic(config, google) {
       const problem = problemWith(u);
       if (problem) return [200, { ok: false, error: `${problem} Nothing was saved.` }];
       if (u.kind === 'list' && !config.address) return [200, { ok: false, error: 'The mailing address is not set, and every email needs it. Nothing was saved.' }];
-      if (!(await list.read(UPDATES)).rows.some((r) => r.Id === u.id)) await list.add(UPDATES, [{ Id: u.id, State: 'scheduled', Subject: u.subject, 'Send at': u.sendAt, 'Written by': String(u.by ?? ''), Signed: o.update, Signature: o.updateSignature }]);
+      const before = (await list.read(UPDATES)).rows.find((r) => r.Id === u.id);
+      if (before) { // the same button pressed twice is fine; different words under the same id are not
+        const b = checker.open(before.Signed, before.Signature);
+        if (b?.subject !== u.subject || b?.body !== u.body || b?.kind !== u.kind) return [200, { ok: false, error: 'An earlier version of this email was already saved, and that is the one that will go out. Cancel it below, then start a new email. The new version was not saved.' }];
+      } else await list.add(UPDATES, [{ Id: u.id, State: 'scheduled', Subject: u.subject, 'Send at': u.sendAt, 'Written by': String(u.by ?? ''), Signed: o.update, Signature: o.updateSignature }]);
       return [200, { ok: true, id: u.id }];
     }
     if (o.do === 'cancel') {

@@ -102,6 +102,8 @@ test('an email is saved once, shows in the overview, and can be canceled while i
   assert.equal((await (await save()).json()).ok, true);
   assert.equal((await (await save()).json()).ok, true);
   assert.equal(s.g.tabs.Updates.length, 2);
+  const edited = update({ sendAt: '2099-01-01T00:00:00Z', body: 'Different' });
+  assert.match((await (await ask(s.url, signed({ do: 'save', at: now(), update: edited[5], updateSignature: edited[6] }))).json()).error, /earlier version/);
   assert.equal((await (await ask(s.url, signed({ do: 'overview', at: now() }))).json()).updates[0].state, 'scheduled');
   assert.equal((await (await ask(s.url, signed({ do: 'cancel', at: now(), id: row[0] }))).json()).ok, true);
   assert.equal(s.g.tabs.Updates[1][1], 'canceled');
