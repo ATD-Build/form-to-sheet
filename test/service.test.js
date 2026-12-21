@@ -406,13 +406,12 @@ test('when Workspace has not allowed sending, the entry is still saved and the w
   s.stop();
 });
 
-test('a ticked sign-up box, or a sign-up form, passes only the email and first name to the newsletter list', async () => {
+test('a newsletter sign-up is saved in the Sheet like any entry, and nothing about it goes to the website', async () => {
   fake.forms = MAILFORMS(); fake.siteKey = 'site-secret';
   const s = await start();
   await sendForm(s.url, 'contact', { first_name: 'Ana', email: 'ana@example.com', message: 'Private words', newsletter: true });
-  assert.deepEqual(fake.subs[0], { auth: 'Bearer site-secret', body: { email: 'ana@example.com', first_name: 'Ana' } });
-  await sendForm(s.url, 'newsletter', { email: 'bo@example.com' });
-  assert.deepEqual(fake.subs[1].body, { email: 'bo@example.com' });
-  assert.equal(fake.mails.length, 0); // no MAIL_FROM set: nothing is emailed
+  assert.equal(fake.rows.at(-1).at(-1), 'Yes');
+  assert.equal(fake.subs.length, 0);
+  assert.deepEqual(fake.told[0].body, { form: 'contact' });
   s.stop();
 });

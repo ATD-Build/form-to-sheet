@@ -315,27 +315,6 @@ export function createApp(config, replaceForTests = {}) {
       return false;
     }
   }
-  // Adds someone to the website's newsletter list: only their email and first name, and only when the form says so
-  // (a sign-up form, or a ticked "sign me up" box). Needs the website's API key, like tellSite.
-  async function subscribe(origin, form, answers) {
-    const ticked = form.subscribe || form.fields.some((f) => f.news && answers[f.label] === 'Yes');
-    const email = form.fields.filter((f) => f.type === 'email').map((f) => answers[f.label]).find((v) => v && EMAIL.test(v));
-    if (!ticked || !email) return;
-    try {
-      if (Date.now() >= state.siteKeyUntil) [state.siteKey, state.siteKeyUntil] = [await secret(SITE_KEY_NAME), Date.now() + KEY_FOR_MS];
-      if (!state.siteKey) return;
-      const first = form.fields.find((f) => f.name === 'first_name');
-      const r = await fetch(G.subscribe || `${origin}/api/v1/mail/subscribe`, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
-        headers: { authorization: `Bearer ${state.siteKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ email, ...(first && answers[first.label] ? { first_name: answers[first.label] } : {}) }),
-      });
-      r.body?.cancel();
-      if (!r.ok) console.error(`A newsletter sign-up was not passed on: the website answered ${r.status}`);
-    } catch (e) {
-      console.error(`A newsletter sign-up was not passed on: ${e.message}`);
-    }
-  }
   // RAW means a value such as "=SUM(...)" is stored as text and never runs as a formula.
   async function addRow(row) {
     await getReady();
@@ -520,7 +499,6 @@ export function createApp(config, replaceForTests = {}) {
       if (formId) {
         const emailed = await mailEntry(form, entry.answers);
         await tellSite(origin, formId, to.routedBy && form.fields.some((f) => f.route) ? to.routedBy : '', emailed);
-        await subscribe(origin, form, entry.answers);
       }
       return send(200, { ok: true }, cors);
     } catch (e) {

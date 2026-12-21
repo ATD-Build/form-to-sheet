@@ -60,8 +60,9 @@ and the website is told it was not emailed, so it sends its plain notice instead
 
 ## Newsletter sign-ups
 
-A form marked `subscribe: "always"`, or a tick-box with `news: true` that was ticked, sends only the person's email
-and first name to `<website>/api/v1/mail/subscribe`, with the `site-key`. Nothing else they typed is sent.
+A sign-up is saved like any other entry: in the form's tab in the Sheet (the newsletter form's own tab, or the
+"sign me up" column on a contact form). Nothing is sent to the website. Sending newsletters from the practice's
+Workspace, with the lists kept in a Google Sheet, is planned for a later version.
 
 ## How it protects the form
 
