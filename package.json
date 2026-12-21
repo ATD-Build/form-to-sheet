@@ -8,6 +8,6 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "start": "node index.js",
-    "test": "node --test --test-force-exit --test-timeout=20000 test/"
+    "test": "node --test --test-force-exit --test-timeout=20000 \"test/*.test.js\""
   }
 }
