@@ -1,7 +1,8 @@
 // Receives forms from a website and adds each entry as a row in a Google Sheet, one tab per form.
 //
 // What it will do:   add a row (POST /submit for the waitlist, POST /submit/<form> for a form the website
-//                    describes in its own /forms.json), report its own health (GET /status).
+//                    describes in its own /forms.json), report its own health (GET /status), and, when a form asks,
+//                    email that entry to the practice's own addresses from the practice's Google Workspace.
 // What it won't do:  read, list, change or delete entries. There is no code path for it.
 // What it never logs or reports: anything a visitor typed.
 import http from 'node:http';
@@ -16,7 +17,13 @@ const GOOGLE = {
   secrets: 'https://secretmanager.googleapis.com',
   docs: 'https://docs.google.com',
   verify: 'https://www.google.com/recaptcha/api/siteverify',
+  iam: 'https://iamcredentials.googleapis.com',
+  oauth: 'https://oauth2.googleapis.com/token',
+  gmail: 'https://gmail.googleapis.com',
 };
+const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
+const MAX_MAIL_TO = 10;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ENTRIES = 'Waitlist';
 const CHECK = 'Service check';
 const KEY_NAME = 'recaptcha-secret'; // the reCAPTCHA secret key lives in Secret Manager under this name
@@ -45,7 +52,7 @@ const KINDS = {
   date: { max: 10, pattern: /^\d{4}-\d{2}-\d{2}$/ }, choice: { max: 200 }, checkbox: {},
 };
 const tabName = (name) => name.replace(/[\[\]*?:\/\\']/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
-export function readForms(j) {
+export function readForms(j, mailDomains = []) {
   const out = new Map();
   for (const f of Array.isArray(j?.forms) ? j.forms.slice(0, MAX_FORMS) : []) {
     if (!f || typeof f.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,59}$/.test(f.id) || typeof f.name !== 'string') continue;
@@ -64,10 +71,13 @@ export function readForms(j) {
         if (!Object.keys(route).length) route = null;
       }
       labels.add(label);
-      fields.push({ name: q.name, label, type: q.type, required: q.required === true, options, route });
+      fields.push({ name: q.name, label, type: q.type, required: q.required === true, options, route, news: q.type === 'checkbox' && q.news === true });
     }
     const sheet = typeof f.sheet === 'string' && SHEET_ID.test(f.sheet) ? f.sheet : null;
-    if (fields.length) out.set(f.id, { tab, fields, sheet });
+    // Answers are emailed only to the practice's own domains, whatever the website's list says.
+    const mailTo = (Array.isArray(f.email_answers) ? f.email_answers : []).filter((e) => typeof e === 'string' && EMAIL.test(e.trim()))
+      .map((e) => e.trim().toLowerCase()).filter((e) => mailDomains.includes(e.split('@')[1])).slice(0, MAX_MAIL_TO);
+    if (fields.length) out.set(f.id, { tab, fields, sheet, mailTo, subscribe: f.subscribe === 'always' });
   }
   return out;
 }
@@ -131,7 +141,9 @@ function readEntry(body) {
 
 export function createApp(config, replaceForTests = {}) {
   const G = { ...GOOGLE, ...replaceForTests };
-  const state = { ready: false, token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map(), forms: new Map(), email: '', siteKey: null, siteKeyUntil: 0, others: new Map() };
+  const mailFrom = (config.mailFrom || '').trim().toLowerCase();
+  const mailDomains = (config.mailDomains?.length ? config.mailDomains : mailFrom ? [mailFrom.split('@')[1]] : []).map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const state = { mailToken: null, mailUntil: 0, mail: mailFrom ? 'not tried yet' : 'off', token: null, tokenUntil: 0, lastCheck: null, lastCheckOk: null, failures: [], sharing: 'unknown', sharingAt: 0, captcha: 'off', key: '', keyUntil: 0, project: '', sent: new Map(), forms: new Map(), email: '', siteKey: null, siteKeyUntil: 0, others: new Map() };
 
   async function token() {
     if (state.token && Date.now() < state.tokenUntil) return state.token;
@@ -206,7 +218,7 @@ export function createApp(config, replaceForTests = {}) {
       if (!r.ok) throw new Error(`the website answered ${r.status}`);
       const raw = await r.text();
       if (raw.length > FORMS_MAX_BYTES) throw new Error('the list is too long');
-      const forms = readForms(JSON.parse(raw));
+      const forms = readForms(JSON.parse(raw), mailDomains);
       state.forms.set(origin, { forms, until: Date.now() + FORMS_FOR_MS });
       return forms;
     } catch (e) {
@@ -239,19 +251,89 @@ export function createApp(config, replaceForTests = {}) {
   // Tells the website a new entry is in, so it can email staff. Only the form's id and, for a routed form, the
   // option chosen (a therapist's name) are sent: never an answer. Needs the website's API key in Secret Manager
   // under SITE_KEY_NAME; without it nothing is sent. A failure here never undoes the saved entry.
-  async function tellSite(origin, formId, routedBy) {
+  async function tellSite(origin, formId, routedBy, emailed = false) {
     try {
       if (Date.now() >= state.siteKeyUntil) [state.siteKey, state.siteKeyUntil] = [await secret(SITE_KEY_NAME), Date.now() + KEY_FOR_MS];
       if (!state.siteKey) return;
       const r = await fetch(G.notify || `${origin}/api/v1/forms/notify`, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
         headers: { authorization: `Bearer ${state.siteKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify(routedBy ? { form: formId, therapist: routedBy } : { form: formId }),
+        body: JSON.stringify({ form: formId, ...(routedBy ? { therapist: routedBy } : {}), ...(emailed ? { emailed: true } : {}) }),
       });
       r.body?.cancel();
       if (!r.ok) console.error(`The website was not told about a new entry: it answered ${r.status}`);
     } catch (e) {
       console.error(`The website was not told about a new entry: ${e.message}`);
+    }
+  }
+  // ---- emailing an entry, from the practice's own Google Workspace ----
+  // The service signs in to Gmail as MAIL_FROM through domain-wide delegation, with no stored key: Google signs a
+  // short note for this service's own identity (IAM Credentials), which is traded for a Gmail token that can only send.
+  // A Workspace admin must allow this service's client ID the gmail.send scope once. Until then emailing fails, the
+  // website is told, and it sends its plain "new answer" notice instead.
+  async function mailToken() {
+    if (state.mailToken && Date.now() < state.mailUntil) return state.mailToken;
+    const sa = await serviceEmail();
+    if (!sa) throw new Error('this service does not know its own Google identity');
+    const now = Math.floor(Date.now() / 1000);
+    const s = await fetch(`${G.iam}/v1/projects/-/serviceAccounts/${encodeURIComponent(sa)}:signJwt`, {
+      method: 'POST', headers: { authorization: `Bearer ${await token()}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ payload: JSON.stringify({ iss: sa, sub: mailFrom, scope: GMAIL_SCOPE, aud: GOOGLE.oauth, iat: now, exp: now + 3600 }) }),
+    });
+    if (!s.ok) throw new Error(`Google would not sign for this service (${s.status}). It needs the Service Account Token Creator role on itself.`);
+    const t = await fetch(G.oauth, { method: 'POST', body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: (await s.json()).signedJwt }) });
+    if (!t.ok) throw new Error(`Google Workspace did not allow sending as ${mailFrom} (${t.status}). A Workspace admin must allow this service's client ID the gmail.send scope.`);
+    const j = await t.json();
+    [state.mailToken, state.mailUntil] = [j.access_token, Date.now() + Math.max(0, (j.expires_in || 600) - 120) * 1000];
+    return state.mailToken;
+  }
+  const header = (v) => String(v).replace(/[\r\n]+/g, ' ').trim();
+  const word = (v) => `=?UTF-8?B?${Buffer.from(header(v)).toString('base64')}?=`;
+  // Sends one entry's answers. Returns true only when Gmail accepted it. Never logs the answers.
+  async function mailEntry(form, answers) {
+    if (!mailFrom || !form.mailTo?.length) return false;
+    try {
+      const replyTo = form.fields.filter((f) => f.type === 'email').map((f) => answers[f.label]).find((v) => v && /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(v));
+      const who = ['first_name', 'last_name', 'name'].map((n) => form.fields.find((f) => f.name === n)).filter(Boolean).map((f) => answers[f.label]).filter(Boolean).join(' ');
+      const text = [`A new entry on the "${form.tab}" form on the website:`, '', ...form.fields.map((f) => `${f.label}:\n${answers[f.label] || '(left empty)'}\n`),
+        replyTo ? 'Reply to this email to answer them.' : '', '', 'It is also saved in the Google Sheet.'].join('\n');
+      const raw = [`From: ${word('Free Yourself website')} <${mailFrom}>`, `To: ${form.mailTo.join(', ')}`, ...(replyTo ? [`Reply-To: <${header(replyTo)}>`] : []),
+        `Subject: ${word(`${form.tab}${who ? `: ${who}` : ''}`.slice(0, 150))}`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '',
+        Buffer.from(text).toString('base64').replace(/.{76}/g, '$&\r\n')].join('\r\n');
+      const r = await fetch(`${G.gmail}/gmail/v1/users/me/messages/send`, {
+        method: 'POST', headers: { authorization: `Bearer ${await mailToken()}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ raw: Buffer.from(raw).toString('base64url') }), signal: AbortSignal.timeout(10000),
+      });
+      r.body?.cancel();
+      if (!r.ok) throw new Error(`Gmail answered ${r.status}`);
+      state.mail = 'working';
+      return true;
+    } catch (e) {
+      state.mail = 'failing';
+      state.mailToken = null;
+      console.error(`An entry was saved but could not be emailed: ${e.message}`);
+      return false;
+    }
+  }
+  // Adds someone to the website's newsletter list: only their email and first name, and only when the form says so
+  // (a sign-up form, or a ticked "sign me up" box). Needs the website's API key, like tellSite.
+  async function subscribe(origin, form, answers) {
+    const ticked = form.subscribe || form.fields.some((f) => f.news && answers[f.label] === 'Yes');
+    const email = form.fields.filter((f) => f.type === 'email').map((f) => answers[f.label]).find((v) => v && EMAIL.test(v));
+    if (!ticked || !email) return;
+    try {
+      if (Date.now() >= state.siteKeyUntil) [state.siteKey, state.siteKeyUntil] = [await secret(SITE_KEY_NAME), Date.now() + KEY_FOR_MS];
+      if (!state.siteKey) return;
+      const first = form.fields.find((f) => f.name === 'first_name');
+      const r = await fetch(G.subscribe || `${origin}/api/v1/mail/subscribe`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+        headers: { authorization: `Bearer ${state.siteKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ email, ...(first && answers[first.label] ? { first_name: answers[first.label] } : {}) }),
+      });
+      r.body?.cancel();
+      if (!r.ok) console.error(`A newsletter sign-up was not passed on: the website answered ${r.status}`);
+    } catch (e) {
+      console.error(`A newsletter sign-up was not passed on: ${e.message}`);
     }
   }
   // RAW means a value such as "=SUM(...)" is stored as text and never runs as a formula.
@@ -314,7 +396,7 @@ export function createApp(config, replaceForTests = {}) {
     await key();
     const captcha = state.captcha;
     const exposed = state.sharing === 'public';
-    const stateWord = !state.lastCheckOk || exposed ? 'down' : state.failures.length || captcha === 'failing' ? 'degraded' : 'working';
+    const stateWord = !state.lastCheckOk || exposed ? 'down' : state.failures.length || captcha === 'failing' || state.mail === 'failing' ? 'degraded' : 'working';
     return {
       state: stateWord,
       sheet: !config.sheetId ? 'not set up' : state.lastCheckOk ? 'ok' : 'failing',
@@ -323,6 +405,7 @@ export function createApp(config, replaceForTests = {}) {
       captcha,
       last_check: state.lastCheck,
       failed_saves_last_hour: state.failures.length,
+      email: state.mail,
       service_email: await serviceEmail(),
       other_sheets: otherSheets().map((id) => ({ id, ...(state.others.get(id) ? { access: state.others.get(id).access, sharing: state.others.get(id).sharing } : { access: 'not checked yet', sharing: 'unknown' }) })),
       version: VERSION,
@@ -434,7 +517,11 @@ export function createApp(config, replaceForTests = {}) {
         console.error(`An entry could not be saved: ${e.message}`);
         return send(502, { ok: false, error: 'The entry could not be saved. Nothing was saved.' }, cors);
       }
-      if (formId) await tellSite(origin, formId, to.routedBy && form.fields.some((f) => f.route) ? to.routedBy : '');
+      if (formId) {
+        const emailed = await mailEntry(form, entry.answers);
+        await tellSite(origin, formId, to.routedBy && form.fields.some((f) => f.route) ? to.routedBy : '', emailed);
+        await subscribe(origin, form, entry.answers);
+      }
       return send(200, { ok: true }, cors);
     } catch (e) {
       console.error(`Unexpected problem: ${e.message}`);

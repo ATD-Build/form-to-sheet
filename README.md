@@ -45,6 +45,24 @@ saved entry, with that key, so the website can email staff "a new answer is in".
 routed form, the option chosen (a therapist's name). Never an answer. With no such secret nothing is sent. A failure
 here is logged and never undoes the saved entry.
 
+## Emailing a form's answers
+
+A form can ask for its answers to be emailed (the website's `email_answers` list), such as a contact form whose message
+staff want to read and reply to. The service sends it through Gmail **as `MAIL_FROM`, from your own Google Workspace**,
+so the answers stay with Google and never pass through the website. It sends only to addresses in `MAIL_DOMAINS`
+(default: `MAIL_FROM`'s domain), whatever the website's list says. Reply-To is the person who wrote.
+
+There is no stored key. The service signs for its own identity (it holds the Service Account Token Creator role on
+itself) and trades that for a Gmail token that can only send. A Workspace admin allows it once under Security > API
+controls > Domain-wide delegation: this service's client ID with the scope `https://www.googleapis.com/auth/gmail.send`.
+`install.sh` prints the client ID. If sending fails, the entry is still saved, `/status` shows `"email": "failing"`,
+and the website is told it was not emailed, so it sends its plain notice instead.
+
+## Newsletter sign-ups
+
+A form marked `subscribe: "always"`, or a tick-box with `news: true` that was ticked, sends only the person's email
+and first name to `<website>/api/v1/mail/subscribe`, with the `site-key`. Nothing else they typed is sent.
+
 ## How it protects the form
 
 - Only pages on the website addresses you list may send entries.
@@ -62,6 +80,8 @@ here is logged and never undoes the saved entry.
 | `SHEET_ID` | The long code in the Sheet's address, between `/d/` and `/edit`. |
 | `ALLOWED_ORIGINS` | Website addresses that may send entries, separated by commas. |
 | `RECAPTCHA_MIN_SCORE` | Lowest reCAPTCHA score accepted. Default 0.5. |
+| `MAIL_FROM` | Optional. The Workspace address form answers are emailed from. Empty: nothing is emailed. |
+| `MAIL_DOMAINS` | Optional. Domains answers may be emailed to, separated by commas. Default: `MAIL_FROM`'s domain. |
 
 The reCAPTCHA secret key is not a setting. It is kept in Secret Manager, in the same project, as a secret named
 `recaptcha-secret`. With no such secret the spam check is off.
