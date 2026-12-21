@@ -7,6 +7,7 @@
 // What it never logs or reports: anything a visitor typed.
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
+import { newsletter } from './newsletter.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const GOOGLE = {
@@ -197,6 +198,19 @@ export function createApp(config, replaceForTests = {}) {
     return r.json();
   }
   const range = (tab, cells) => `/values/${encodeURIComponent(`'${tab}'!${cells}`)}`;
+  const tabsOf = async (id) => (await sheets('GET', '?fields=sheets.properties.title', null, id)).sheets.map((s) => s.properties.title);
+  const news = newsletter({ ...config, testDomains: mailDomains }, {
+    secret: (name) => secret(name),
+    tabs: tabsOf,
+    values: (id, r) => sheets('GET', `/values/${encodeURIComponent(r)}`, null, id),
+    append: (id, tab, rows) => sheets('POST', `${range(tab, 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { values: rows }, id),
+    async ensureTab(id, tab, head) {
+      if ((await tabsOf(id)).includes(tab)) return;
+      await sheets('POST', ':batchUpdate', { requests: [{ addSheet: { properties: { title: tab } } }] }, id);
+      await sheets('PUT', `${range(tab, 'A1')}?valueInputOption=RAW`, { values: [head] }, id);
+    },
+    gmail: (raw) => gmail(raw),
+  });
 
   // Make sure both tabs exist and the entries tab has its header row. Runs once per start.
   async function getReady() {
@@ -287,6 +301,26 @@ export function createApp(config, replaceForTests = {}) {
     [state.mailToken, state.mailUntil] = [j.access_token, Date.now() + Math.max(0, (j.expires_in || 600) - 120) * 1000];
     return state.mailToken;
   }
+  // Sends one message through Gmail as MAIL_FROM. Throws with the status when Gmail says no.
+  async function gmail(raw) {
+    if (!mailFrom) throw Object.assign(new Error('MAIL_FROM is not set'), { status: 403 });
+    let r;
+    try {
+      r = await fetch(`${G.gmail}/gmail/v1/users/me/messages/send`, {
+        method: 'POST', headers: { authorization: `Bearer ${await mailToken()}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ raw: Buffer.from(raw).toString('base64url') }), signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      state.mail = 'failing'; state.mailToken = null;
+      throw Object.assign(e, { status: e.status || 403 });
+    }
+    r.body?.cancel();
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) [state.mail, state.mailToken] = ['failing', null];
+      throw Object.assign(new Error(`Gmail answered ${r.status}`), { status: r.status });
+    }
+    state.mail = 'working';
+  }
   const header = (v) => String(v).replace(/[\r\n]+/g, ' ').trim();
   const word = (v) => `=?UTF-8?B?${Buffer.from(header(v)).toString('base64')}?=`;
   // Sends one entry's answers. Returns true only when Gmail accepted it. Never logs the answers.
@@ -300,13 +334,7 @@ export function createApp(config, replaceForTests = {}) {
       const raw = [`From: ${word('Free Yourself website')} <${mailFrom}>`, `To: ${form.mailTo.join(', ')}`, ...(replyTo ? [`Reply-To: <${header(replyTo)}>`] : []),
         `Subject: ${word(`${form.tab}${who ? `: ${who}` : ''}`.slice(0, 150))}`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '',
         Buffer.from(text).toString('base64').replace(/.{76}/g, '$&\r\n')].join('\r\n');
-      const r = await fetch(`${G.gmail}/gmail/v1/users/me/messages/send`, {
-        method: 'POST', headers: { authorization: `Bearer ${await mailToken()}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ raw: Buffer.from(raw).toString('base64url') }), signal: AbortSignal.timeout(10000),
-      });
-      r.body?.cancel();
-      if (!r.ok) throw new Error(`Gmail answered ${r.status}`);
-      state.mail = 'working';
+      await gmail(raw);
       return true;
     } catch (e) {
       state.mail = 'failing';
@@ -315,26 +343,15 @@ export function createApp(config, replaceForTests = {}) {
       return false;
     }
   }
-  // Adds someone to the website's newsletter list: only their email and first name, and only when the form says so
-  // (a sign-up form, or a ticked "sign me up" box). Needs the website's API key, like tellSite.
-  async function subscribe(origin, form, answers) {
+  // A newsletter sign-up (a sign-up form, or a ticked "sign me up" box) goes on the sign-up list in the practice's
+  // newsletter Sheet: only the email address, first name and which form. Nothing goes to the website.
+  async function subscribe(form, answers) {
     const ticked = form.subscribe || form.fields.some((f) => f.news && answers[f.label] === 'Yes');
     const email = form.fields.filter((f) => f.type === 'email').map((f) => answers[f.label]).find((v) => v && EMAIL.test(v));
     if (!ticked || !email) return;
-    try {
-      if (Date.now() >= state.siteKeyUntil) [state.siteKey, state.siteKeyUntil] = [await secret(SITE_KEY_NAME), Date.now() + KEY_FOR_MS];
-      if (!state.siteKey) return;
-      const first = form.fields.find((f) => f.name === 'first_name');
-      const r = await fetch(G.subscribe || `${origin}/api/v1/mail/subscribe`, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
-        headers: { authorization: `Bearer ${state.siteKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ email, ...(first && answers[first.label] ? { first_name: answers[first.label] } : {}) }),
-      });
-      r.body?.cancel();
-      if (!r.ok) console.error(`A newsletter sign-up was not passed on: the website answered ${r.status}`);
-    } catch (e) {
-      console.error(`A newsletter sign-up was not passed on: ${e.message}`);
-    }
+    const first = form.fields.find((f) => f.name === 'first_name');
+    try { await news.signUp(email, first ? answers[first.label] : '', form.tab); }
+    catch (e) { console.error(`A newsletter sign-up could not be added to the newsletter Sheet: ${e.message}`); }
   }
   // RAW means a value such as "=SUM(...)" is stored as text and never runs as a formula.
   async function addRow(row) {
@@ -406,6 +423,7 @@ export function createApp(config, replaceForTests = {}) {
       last_check: state.lastCheck,
       failed_saves_last_hour: state.failures.length,
       email: state.mail,
+      newsletter: news.on ? 'on' : 'off',
       service_email: await serviceEmail(),
       other_sheets: otherSheets().map((id) => ({ id, ...(state.others.get(id) ? { access: state.others.get(id).access, sharing: state.others.get(id).sharing } : { access: 'not checked yet', sharing: 'unknown' }) })),
       version: VERSION,
@@ -430,13 +448,13 @@ export function createApp(config, replaceForTests = {}) {
     if (recent.length >= PER_ADDRESS) return state.sent.set(address, recent), true;
     return state.sent.set(address, [...recent, now]), false;
   }
-  function readBody(req) {
+  function readBody(req, max = MAX_BYTES) {
     return new Promise((resolve, reject) => {
       let size = 0;
       const parts = [];
       req.on('data', (c) => {
         size += c.length;
-        if (size > MAX_BYTES) return reject(Object.assign(new Error('too big'), { tooBig: true }));
+        if (size > max) return reject(Object.assign(new Error('too big'), { tooBig: true }));
         parts.push(c);
       });
       req.on('end', () => resolve(Buffer.concat(parts).toString('utf8')));
@@ -458,6 +476,26 @@ export function createApp(config, replaceForTests = {}) {
         if (!config.sheetId) return send(404, { ok: false, error: 'No Sheet is set up yet.' });
         res.writeHead(302, { location: `${GOOGLE.docs}/spreadsheets/d/${encodeURIComponent(config.sheetId)}/edit`, 'cache-control': 'no-store' });
         return res.end();
+      }
+      // Newsletters: an unsubscribe link anyone may open, and the website's own calls, which carry the newsletter key.
+      const self = config.publicUrl || `https://${req.headers.host}`;
+      if (path === '/unsubscribe' && (req.method === 'GET' || req.method === 'POST')) {
+        if (!news.on) return send(404, { ok: false, error: 'Nothing is at this address.' });
+        const r = await news.unsubPage(req, new URL(req.url, 'http://x'));
+        res.writeHead(r.status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' });
+        return res.end(r.html);
+      }
+      if (path.startsWith('/newsletter/')) {
+        if (!news.on) return send(404, { ok: false, error: 'No newsletter Sheet is set up.' });
+        if (!(await news.allowed(req))) return send(401, { ok: false, error: 'This needs the website\'s newsletter key.' });
+        if (path === '/newsletter/lists' && req.method === 'GET') return send(200, await news.lists());
+        if (path === '/newsletter/send' && req.method === 'POST') {
+          let b;
+          try { b = JSON.parse(await readBody(req, 1_000_000)); } catch { return send(400, { ok: false, error: 'The newsletter could not be read.' }); }
+          const r = await news.send(self, b || {});
+          return r.error ? send(r.status, { ok: false, error: r.error }) : send(200, r.body);
+        }
+        return send(404, { ok: false, error: 'Nothing is at this address.' });
       }
       const formId = path.startsWith('/submit/') ? path.slice(8) : '';
       if (path !== '/submit' && !/^[a-z0-9][a-z0-9-]{0,59}$/.test(formId)) return send(404, { ok: false, error: 'Nothing is at this address.' });
@@ -520,7 +558,7 @@ export function createApp(config, replaceForTests = {}) {
       if (formId) {
         const emailed = await mailEntry(form, entry.answers);
         await tellSite(origin, formId, to.routedBy && form.fields.some((f) => f.route) ? to.routedBy : '', emailed);
-        await subscribe(origin, form, entry.answers);
+        await subscribe(form, entry.answers);
       }
       return send(200, { ok: true }, cors);
     } catch (e) {

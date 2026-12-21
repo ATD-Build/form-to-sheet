@@ -15,7 +15,7 @@ const FORMS = () => ({ forms: [
   ] },
   { id: 'feedback', name: 'Share feedback', fields: [{ name: 'message', label: 'Feedback', type: 'long', required: true }] },
 ] });
-const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS(), siteKey: null, told: [], mails: [], subs: [], dwd: true };
+const fake = { tabs: [], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS(), siteKey: null, told: [], mails: [], subs: [], dwd: true, news: {}, newsKey: null, gmailFail: null };
 let google, googleUrl;
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${s.address().port}`)));
 
@@ -30,15 +30,28 @@ before(async () => {
       if (url.startsWith('/forms.json')) return fake.forms === null ? json(500, {}) : json(200, fake.forms);
       if (url.startsWith('/project')) return res.end('pretend-project');
       if (url.startsWith('/v1/projects/pretend-project/secrets/recaptcha-secret/')) return fake.keyDenied ? json(403, {}) : fake.key === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.key).toString('base64') } });
+      if (url.startsWith('/v1/projects/pretend-project/secrets/newsletter-key/')) return fake.newsKey === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.newsKey).toString('base64') } });
       if (url.startsWith('/v1/projects/pretend-project/secrets/site-key/')) return fake.siteKey === null ? json(404, {}) : json(200, { payload: { data: Buffer.from(fake.siteKey).toString('base64') } });
       if (url.startsWith('/email')) return res.end('form-to-sheet@pretend-project.iam.gserviceaccount.com');
       if (url.startsWith('/notify')) return fake.told.push({ auth: req.headers.authorization, body: JSON.parse(raw) }), json(200, {});
       if (url.startsWith('/token')) return json(200, { access_token: 'pretend', expires_in: 3600 });
       if (url.startsWith('/v1/projects/-/serviceAccounts/')) return json(200, { signedJwt: 'pretend.jwt.' + Buffer.from(JSON.parse(raw).payload).toString('base64url') });
       if (url.startsWith('/oauth')) return fake.dwd ? json(200, { access_token: 'gmail-pretend', expires_in: 3600 }) : json(401, { error: 'unauthorized_client' });
+      if (url.startsWith('/gmail/') && fake.gmailFail) return json(fake.gmailFail, {});
       if (url.startsWith('/gmail/')) return fake.mails.push({ auth: req.headers.authorization, raw: Buffer.from(JSON.parse(raw).raw, 'base64url').toString('utf8') }), json(200, { id: 'm1' });
       if (url.startsWith('/subscribe')) return fake.subs.push({ auth: req.headers.authorization, body: JSON.parse(raw) }), json(200, { added: true });
       if (url.startsWith('/verify')) return json(200, fake.badSecret ? { success: false, 'error-codes': ['invalid-input-secret'] } : { success: fake.human, score: fake.human ? 0.9 : 0.1 });
+      if (url.startsWith('/v4/spreadsheets/news-sheet')) {
+        const N = fake.news, body = raw ? JSON.parse(raw) : null;
+        if (url.includes(':batchUpdate')) { body.requests.forEach((q) => (N[q.addSheet.properties.title] = [])); return json(200, {}); }
+        const m = url.match(/\/values\/'([^']+)'!([A-Z0-9:]+)/);
+        if (!m) return json(200, { sheets: Object.keys(N).map((title) => ({ properties: { title } })) });
+        const tab = N[m[1]];
+        if (!tab) return json(400, {});
+        if (url.includes(':append')) { tab.push(...body.values); return json(200, {}); }
+        if (req.method === 'PUT') { tab[0] = body.values[0]; return json(200, {}); }
+        return json(200, tab.length ? { values: tab } : {});
+      }
       fake.calls.push(`${req.method} ${url}`);
       if (fake.fail) return json(500, { error: 'pretend outage' });
       const body = raw ? JSON.parse(raw) : null;
@@ -52,7 +65,7 @@ before(async () => {
   googleUrl = await listen(google);
 });
 after(() => google.close());
-beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS(), siteKey: null, told: [], mails: [], subs: [], dwd: true }));
+beforeEach(() => Object.assign(fake, { tabs: ['Sheet1'], cells: {}, rows: [], fail: false, calls: [], human: true, badSecret: false, key: null, keyDenied: false, open: false, forms: FORMS(), siteKey: null, told: [], mails: [], subs: [], dwd: true, news: {}, newsKey: null, gmailFail: null }));
 
 async function start(extra = {}) {
   const app = createApp({ sheetId: 'pretend-sheet', allowedOrigins: [SITE], recaptchaMinScore: 0.5, ...extra }, { sheets: googleUrl, secrets: googleUrl, docs: googleUrl, forms: `${googleUrl}/forms.json`, project: `${googleUrl}/project`, email: `${googleUrl}/email`, notify: `${googleUrl}/notify`, token: `${googleUrl}/token`, verify: `${googleUrl}/verify`, iam: googleUrl, oauth: `${googleUrl}/oauth`, gmail: googleUrl, subscribe: `${googleUrl}/subscribe` });
@@ -142,7 +155,7 @@ test('status says working, and holds nothing a visitor typed', async () => {
   const r = await fetch(`${s.url}/status`);
   const j = await r.json();
   assert.equal(j.state, 'working');
-  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'email', 'failed_saves_last_hour', 'last_check', 'other_sheets', 'service_email', 'sheet', 'sheet_sharing', 'state', 'version']);
+  assert.deepEqual(Object.keys(j).sort(), ['captcha', 'email', 'failed_saves_last_hour', 'last_check', 'newsletter', 'other_sheets', 'service_email', 'sheet', 'sheet_sharing', 'state', 'version']);
   assert.ok(!/Test|Person|example\.com|Made-up/.test(JSON.stringify(j)));
   assert.equal(fake.cells["'Service check'!A1:B1"][0], 'Last check by the form service');
   s.stop();
@@ -406,13 +419,103 @@ test('when Workspace has not allowed sending, the entry is still saved and the w
   s.stop();
 });
 
-test('a ticked sign-up box, or a sign-up form, passes only the email and first name to the newsletter list', async () => {
+test('a ticked sign-up box, or a sign-up form, puts only the email and first name on the newsletter Sheet', async () => {
   fake.forms = MAILFORMS(); fake.siteKey = 'site-secret';
-  const s = await start();
-  await sendForm(s.url, 'contact', { first_name: 'Ana', email: 'ana@example.com', message: 'Private words', newsletter: true });
-  assert.deepEqual(fake.subs[0], { auth: 'Bearer site-secret', body: { email: 'ana@example.com', first_name: 'Ana' } });
+  const s = await start({ newsSheetId: 'news-sheet' });
+  await sendForm(s.url, 'contact', { first_name: 'Ana', email: 'Ana@Example.com', message: 'Private words', newsletter: true });
+  await sendForm(s.url, 'contact', { first_name: 'Ana', email: 'ana@example.com', message: 'Again', newsletter: true });
+  await sendForm(s.url, 'contact', { first_name: 'Cy', email: 'cy@example.com', message: 'No thanks', newsletter: false });
   await sendForm(s.url, 'newsletter', { email: 'bo@example.com' });
-  assert.deepEqual(fake.subs[1].body, { email: 'bo@example.com' });
-  assert.equal(fake.mails.length, 0); // no MAIL_FROM set: nothing is emailed
+  const rows = fake.news['Newsletter subscribers'];
+  assert.deepEqual(rows[0], ['Email', 'First name', 'Added', 'Source']);
+  assert.deepEqual(rows.slice(1).map((r) => [r[0], r[1], r[3]]), [['ana@example.com', 'Ana', 'Contact form'], ['bo@example.com', '', 'Newsletter sign-up']]);
+  assert.ok(!JSON.stringify(rows).includes('Private'));
+  assert.equal(fake.subs.length, 0); // nothing goes to the website
+  s.stop();
+});
+
+// ---- newsletters ----
+const NEWS = { newsSheetId: 'news-sheet', mailFrom: 'admin@example-practice.test', newsFrom: 'newsletter@example-practice.test', newsDailyCap: 50, publicUrl: 'https://svc.test' };
+const nl = (url, path, body, key = 'news-secret') => fetch(`${url}${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+const email = { campaign: '7', list: 'Newsletter subscribers', subject: 'December news', html: '<p>Hi</p><a href="{{unsubscribe}}">Unsubscribe</a>', text: 'Hi\nUnsubscribe: {{unsubscribe}}' };
+const subscribers = (n, extra = []) => [['Email Address', 'First Name', 'Subscription Status'], ...Array.from({ length: n }, (_, i) => [`r${i}@example.com`, `R${i}`, 'Subscribed']), ...extra];
+
+test('newsletter calls need the newsletter key', async () => {
+  fake.newsKey = 'news-secret'; fake.news = { 'Newsletter subscribers': subscribers(2) };
+  const s = await start(NEWS);
+  assert.equal((await nl(s.url, '/newsletter/lists', null, 'wrong')).status, 401);
+  const r = await (await nl(s.url, '/newsletter/lists')).json();
+  assert.deepEqual(r.lists, [{ name: 'Newsletter subscribers', count: 2 }]);
+  s.stop();
+});
+
+test('sends a newsletter in batches from the alias, never twice, skipping the unsubscribed, and records it in the Sheet', async () => {
+  fake.newsKey = 'news-secret';
+  fake.news = { 'Newsletter subscribers': subscribers(45, [['gone@example.com', 'G', 'Unsubscribed'], ['r0@example.com', 'dup', 'Subscribed']]), Unsubscribed: [['Email', 'When'], ['r1@example.com', '2026-01-01']], Sent: [['Sent at', 'Newsletter', 'Email', 'Result']] };
+  const s = await start({ ...NEWS, newsDailyCap: 1500 });
+  const a = await (await nl(s.url, '/newsletter/send', email)).json();
+  assert.deepEqual([a.total, a.sent, a.skipped, a.left, a.capped], [44, 40, 1, 4, false]);
+  const b = await (await nl(s.url, '/newsletter/send', email)).json();
+  assert.deepEqual([b.sent, b.left], [4, 0]);
+  assert.equal(fake.mails.length, 44);
+  const to = fake.mails.map((m) => m.raw.match(/^To: <(.+)>/m)[1]);
+  assert.equal(new Set(to).size, 44);
+  assert.ok(!to.includes('r1@example.com') && !to.includes('gone@example.com'));
+  const m = fake.mails[0].raw;
+  assert.match(m, /^From: =\?UTF-8\?B\?.+\?= <newsletter@example-practice\.test>/m);
+  assert.match(m, /^List-Unsubscribe: <https:\/\/svc\.test\/unsubscribe\?e=[^&]+&t=[\w-]+>/m);
+  assert.match(m, /^List-Unsubscribe-Post: List-Unsubscribe=One-Click/m);
+  assert.equal(fake.news.Sent.length, 45);
+  s.stop();
+});
+
+test('stops at the daily limit and carries on the next call once there is room', async () => {
+  fake.newsKey = 'news-secret';
+  const today = new Date().toISOString();
+  fake.news = { 'Newsletter subscribers': subscribers(30), Sent: [['Sent at', 'Newsletter', 'Email', 'Result'], ...Array.from({ length: 40 }, (_, i) => [today, 'old', `x${i}@example.com`, 'sent'])] };
+  const s = await start(NEWS); // a limit of 50 a day, 40 already used today
+  const a = await (await nl(s.url, '/newsletter/send', email)).json();
+  assert.deepEqual([a.sent, a.left, a.capped], [10, 20, true]);
+  const b = await (await nl(s.url, '/newsletter/send', email)).json();
+  assert.deepEqual([b.sent, b.left, b.capped], [0, 20, true]);
+  s.stop();
+});
+
+test('an unsubscribe link asks first, then takes the address off every list for good', async () => {
+  fake.newsKey = 'news-secret';
+  fake.news = { 'Newsletter subscribers': subscribers(1) };
+  const s = await start(NEWS);
+  await nl(s.url, '/newsletter/send', email);
+  const link = fake.mails[0].raw.match(/^List-Unsubscribe: <https:\/\/svc\.test(\/unsubscribe\?[^>]+)>/m)[1];
+  const look = await fetch(s.url + link);
+  assert.match(await look.text(), /Unsubscribe from our newsletter\?/);
+  assert.equal(fake.news.Unsubscribed.length, 1); // opening the link changes nothing (header row only)
+  const done = await fetch(s.url + link, { method: 'POST', body: 'List-Unsubscribe=One-Click' });
+  assert.equal(done.status, 200);
+  assert.deepEqual(fake.news.Unsubscribed.slice(1).map((r) => r[0]), ['r0@example.com']);
+  const forged = await fetch(s.url + link.replace(/t=[\w-]+/, 't=forged'), { method: 'POST' });
+  assert.equal(forged.status, 400);
+  const r = await (await nl(s.url, '/newsletter/lists')).json();
+  assert.equal(r.lists[0].count, 0);
+  s.stop();
+});
+
+test('a test copy goes only to the practice\'s own addresses, and an email without an unsubscribe link is refused', async () => {
+  fake.newsKey = 'news-secret'; fake.news = { 'Newsletter subscribers': subscribers(1) };
+  const s = await start(NEWS);
+  assert.equal((await nl(s.url, '/newsletter/send', { ...email, test_to: 'someone@gmail.com' })).status, 400);
+  assert.equal((await nl(s.url, '/newsletter/send', { ...email, test_to: 'staff@example-practice.test' })).status, 200);
+  assert.match(fake.mails[0].raw, /^Subject: =\?UTF-8\?B\?/m);
+  assert.equal((await nl(s.url, '/newsletter/send', { ...email, html: '<p>no link</p>' })).status, 400);
+  s.stop();
+});
+
+test('when Gmail refuses, the send stops and nothing is marked sent', async () => {
+  fake.newsKey = 'news-secret'; fake.news = { 'Newsletter subscribers': subscribers(3), Sent: [['Sent at', 'Newsletter', 'Email', 'Result']] }; fake.gmailFail = 429;
+  const s = await start(NEWS);
+  const a = await (await nl(s.url, '/newsletter/send', email)).json();
+  assert.deepEqual([a.sent, a.left], [0, 3]);
+  assert.ok(a.stop);
+  assert.equal(fake.news.Sent.length, 1);
   s.stop();
 });
