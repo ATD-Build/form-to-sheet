@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSender, deadAddresses } from '../sender.js';
-import { emailFrom } from '../message.js';
+import { compose, emailFrom } from '../message.js';
 import { GoogleError } from '../google.js';
 import { PEOPLE_HEADER, UPDATES_HEADER, config, person, plain, pretend, stranger, subject, to, update } from './fake.js';
 
@@ -120,7 +120,7 @@ test('without a mailing address or the alias, nobody on the list is emailed', as
 const bounce = (email, status, action = 'failed') => `From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nContent-Type: multipart/report; boundary="b"; report-type=delivery-status\r\n\r\n--b\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; googlemail.com\r\n\r\nFinal-Recipient: rfc822; ${email}\r\nAction: ${action}\r\nStatus: ${status}\r\n\r\n--b--`;
 test('a dead address is marked bounced; a full mailbox, a delay or a stranger is not', async () => {
   assert.deepEqual(deadAddresses(bounce('A@example.org', '5.1.1')), ['a@example.org']);
-  for (const [s, a] of [['5.2.2'], ['5.7.1'], ['4.4.1'], ['5.1.1', 'delayed']]) assert.deepEqual(deadAddresses(bounce('a@example.org', s, a)), []);
+  for (const [s, a] of [['5.4.5'], ['5.3.4'], ['5.0.0'], ['5.2.2'], ['5.7.1'], ['4.4.1'], ['5.1.1', 'delayed']]) assert.deepEqual(deadAddresses(bounce('a@example.org', s, a)), []);
   const { g, make } = setup({ people: [person('a@example.org'), person('never-emailed@example.org')], updates: [update({ id: 'u-first0001' })] });
   g.tabs.People[2][4] = 'subscribed'; g.tabs.People[2][3] = '2099-01-01T00:00:00Z';
   await make().run();
@@ -128,6 +128,10 @@ test('a dead address is marked bounced; a full mailbox, a delay or a stranger is
   await make().run();
   assert.deepEqual([g.tabs.People[1][4], g.tabs.People[2][4]], ['bounced', 'subscribed']);
   assert.equal(g.tabs['Do not email'][1][2], 'bounced');
+  // Put back by the owner: the same notice does not take them off again.
+  g.tabs.People[1][4] = 'subscribed'; g.tabs['Do not email'].pop();
+  await make().run();
+  assert.equal(g.tabs.People[1][4], 'subscribed');
 });
 test('names and subjects with accents are safe in the headers', async () => {
   const { g, sender } = setup({ people: [person('a@example.org')], updates: [update({ subject: `Café ${'é'.repeat(80)}\r\nBcc: x@y.zz` })] });
@@ -135,4 +139,37 @@ test('names and subjects with accents are safe in the headers', async () => {
   const head = g.sent[0].split('\r\n\r\n')[0];
   assert.ok(!/^Bcc:/im.test(head));
   assert.ok(head.split('\r\n').every((l) => l.length <= 200 && /^[\x20-\x7e]*$/.test(l)));
+});
+test('a Sheet that fails after the claim, before Gmail, does not lose the person', async () => {
+  const { g, make, sentTo } = setup({ people: [person('a@example.org')], updates: [update()] });
+  g.onRead = (tab) => { if (tab === 'Sends' && g.tabs.Sends.at(-1)?.[3] === 'sending') { g.onRead = null; throw new GoogleError('Google Sheets', 429); } };
+  await assert.rejects(make().run());
+  assert.match(g.tabs.Service[1][2], /Sheets answered 429/);
+  assert.equal(g.tabs.Updates[1][1], 'scheduled');
+  await make().run();
+  assert.deepEqual(sentTo(), ['a@example.org']);
+  assert.equal(g.tabs.Service[1][2], '');
+});
+test('a problem with the Gmail account stops the run instead of using up the list', async () => {
+  const { g, make, sentTo } = setup({ people: ['a', 'b', 'c'].map((x) => person(`${x}@example.org`)), updates: [update()] });
+  for (const [status, reason] of [[400, 'failedPrecondition'], [403, 'forbidden'], [401, 'authError']]) { g.fail = () => new GoogleError('Gmail', status, reason); await make().run(); }
+  assert.match(g.tabs.Service[1][2], /Gmail answered 401/);
+  g.fail = null;
+  await make().run();
+  assert.equal(sentTo().length, 3);
+});
+test('a name typed into the form cannot put a link in an email', async () => {
+  for (const name of ['[Claim](https://evil.example/x)', 'https://evil.example', 'evil.example', '$`$`', '**x**', '<b>']) {
+    const m = compose({ subject: 'x', body: 'Hi {name},', name, organization: 'O', address: 'A', unsubscribe: 'https://u.example' });
+    assert.match(m.html, /<p>Hi there,<\/p>/); assert.ok(!m.text.includes('evil'));
+  }
+  assert.match(compose({ subject: 'x', body: 'Hi {name},', name: "Zoë-Ann O'Neil", organization: 'O', address: 'A', unsubscribe: 'u' }).text, /Hi Zoë-Ann,/);
+});
+test('an old update brought back in the Sheet is not sent, and part of the cap is kept for sign-ups', async () => {
+  const old = setup({ people: [person('a@example.org')], updates: [update({ sendAt: '2026-01-02T00:00:00Z' })] });
+  await old.sender.run();
+  assert.deepEqual([old.g.sent.length, old.g.tabs.Updates[1][1]], [0, 'too old']);
+  const s = setup({ over: { cap: 5 }, people: 'abcdef'.split('').map((x) => person(`${x}@example.org`)), updates: [update()] });
+  await s.make().run(); await s.make().run();
+  assert.equal(s.g.sent.length, 4);
 });

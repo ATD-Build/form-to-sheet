@@ -37,7 +37,7 @@ export function createPublic(config, google) {
   }
   async function human(token) {
     const c = await captchaKey();
-    if (c.state === 'off') return true;
+    if (c.state === 'off') return config.mode !== 'on'; // fine for trying it out; never once real welcomes go out
     if (c.state !== 'on' || typeof token !== 'string' || !token || token.length > 4000) return false;
     return google.human(c.key, token, config.recaptchaMinScore);
   }
@@ -55,15 +55,16 @@ export function createPublic(config, google) {
     if (!name) return [400, { ok: false, field: 'name', error: 'Add your name (up to 100 characters). Nothing was saved.' }];
     if (needs === null) return [400, { ok: false, field: 'needs', error: 'Please shorten what you need to 1,000 characters. Nothing was saved.' }];
     if (body.optIn !== true) return [400, { ok: false, field: 'optIn', error: 'Tick the box to get updates. Nothing was saved.' }];
-    if (!(await human(body.token))) return [400, { ok: false, error: 'The spam check did not pass. Please try again. Nothing was saved.' }];
+    if (!(await human(body.token))) return captcha.state !== 'on' ? [503, { ok: false, error: 'Sign-ups are paused while we fix something on our side. Nothing was saved.' }] : [400, { ok: false, error: 'The spam check did not pass. Please try again. Nothing was saved.' }];
     if ((await sharing()) === 'public') return [503, { ok: false, error: 'Sign-ups are paused for a safety check on our side. Nothing was saved.' }];
 
     const { ok, no, people } = await list.audience();
     const row = { Email: email, Name: name, Source: config.source, 'Signed up': new Date().toISOString(), 'What they need': needs };
     // Someone who opted out stays opted out: a form anyone can fill in is not proof they came back. The owner is told.
     if (no.has(email)) {
-      if (people.some((p) => norm(p.Email) === email)) await list.setPerson(email, 'To do', 'asked to come back');
-      else await list.add(PEOPLE, [{ ...row, Status: 'unsubscribed', 'To do': 'asked to come back' }]);
+      const back = `asked to come back ${row['Signed up'].slice(0, 10)}`; // one notice a day at most
+      if (people.some((p) => norm(p.Email) === email)) await list.setPerson(email, 'To do', back);
+      else await list.add(PEOPLE, [{ ...row, Status: 'unsubscribed', 'To do': back }]);
     } else if (!ok.has(email)) await list.add(PEOPLE, [{ ...row, Status: 'subscribed', 'To do': 'welcome' }]);
     // The answer is the same every time, so the form never tells a stranger who is on the list.
     return [200, { ok: true }];
@@ -74,7 +75,7 @@ export function createPublic(config, google) {
     const sends = await list.sends(), day = Date.now() - DAY_MS;
     const count = (s) => new Set(people.filter((p) => norm(p.Status) === s).map((p) => norm(p.Email))).size;
     return {
-      ok: true, mode: config.mode, cap: config.cap, from: config.from, owner: config.owner,
+      ok: true, sender: await list.health(), captcha: (await captchaKey()).state, mode: config.mode, cap: config.cap, from: config.from, owner: config.owner,
       addressSet: !!config.address, sharing: await sharing(),
       subscribed: ok.size, unsubscribed: count('unsubscribed'), bounced: count('bounced'),
       sentToday: sends.all.filter((s) => s.when > day).length,
@@ -91,7 +92,7 @@ export function createPublic(config, google) {
     if (!o || !checker.fresh(o)) return [403, { ok: false, error: 'That request was not signed by the admin. Nothing was changed.' }];
     if (o.do === 'overview') return [200, await overview()];
     if (o.do === 'preview') {
-      const problem = problemWith({ id: 'u-preview00', kind: 'test', sendAt: o.at, subject: o.subject, body: o.body });
+      const problem = problemWith({ id: 'u-preview00', kind: 'test', now: true, sendAt: o.at, subject: o.subject, body: o.body });
       if (problem) return [200, { ok: false, error: problem }];
       return [200, { ok: true, ...compose({ subject: o.subject, body: o.body, name: typeof o.name === 'string' ? o.name : '', organization: config.organization, address: config.address || '[mailing address not set yet]', unsubscribe: `${config.publicUrl}/u/preview` }) }];
     }
@@ -105,7 +106,9 @@ export function createPublic(config, google) {
       const before = (await list.read(UPDATES)).rows.find((r) => r.Id === u.id);
       if (before) { // the same button pressed twice is fine; different words under the same id are not
         const b = checker.open(before.Signed, before.Signature);
-        if (b?.subject !== u.subject || b?.body !== u.body || b?.kind !== u.kind) return [200, { ok: false, error: 'An earlier version of this email was already saved, and that is the one that will go out. Cancel it below, then start a new email. The new version was not saved.' }];
+        if (b?.subject !== u.subject || b?.body !== u.body || b?.kind !== u.kind) return [200, { ok: false, error: 'An earlier version of this email was already saved. Look for it below, then start a new email. The new version was not saved.' }];
+        if (before.State !== 'scheduled') return [200, { ok: false, error: `This email is already marked "${before.State}", so nothing was changed. To send it again, start a new email.` }];
+        if (b.now !== u.now || (!u.now && b.sendAt !== u.sendAt)) return [200, { ok: false, error: 'This email is already waiting to go out at another time. Cancel it below, then start a new email. Nothing was changed.' }];
       } else await list.add(UPDATES, [{ Id: u.id, State: 'scheduled', Subject: u.subject, 'Send at': u.sendAt, 'Written by': String(u.by ?? ''), Signed: o.update, Signature: o.updateSignature }]);
       return [200, { ok: true, id: u.id }];
     }
@@ -117,6 +120,10 @@ export function createPublic(config, google) {
     }
     return [400, { ok: false, error: 'Unknown request. Nothing was changed.' }];
   }
+
+  // One request from the admin at a time, so a button pressed twice saves one row.
+  let last = Promise.resolve();
+  const inTurn = (work) => { const r = last.then(work); last = r.catch(() => {}); return r; };
 
   const readBody = (req, max) => new Promise((resolve, reject) => {
     let size = 0;
@@ -138,7 +145,7 @@ export function createPublic(config, google) {
         let ok = true;
         try { await list.getReady(); } catch (e) { ok = false; console.error(`Check failed: ${e.message}`); }
         const c = await captchaKey(), s = await sharing();
-        return json(200, { state: ok && s !== 'public' && c.state !== 'failing' ? 'working' : 'down', sheet: ok ? 'ok' : 'failing', sheet_sharing: s, captcha: c.state, admin_key: checker.on ? 'set' : 'not set', mode: config.mode });
+        return json(200, { state: ok && s !== 'public' && c.state !== 'failing' && (c.state === 'on' || config.mode !== 'on') ? 'working' : 'down', sheet: ok ? 'ok' : 'failing', sheet_sharing: s, captcha: c.state, admin_key: checker.on ? 'set' : 'not set', mode: config.mode });
       }
       if (path.startsWith('/u/')) {
         const email = emailFrom(config.linkSecret, path.slice(3));
@@ -152,13 +159,13 @@ export function createPublic(config, google) {
         try { await list.block(email, 'unsubscribed', 'unsubscribed'); }
         catch (e) {
           console.error(`An unsubscribe could not be saved: ${e.message}`);
-          return html(502, "That didn't work", `<p>You are still on the list. Please try again in a minute, or ${contact}.</p>`);
+          return html(502, "That didn't go through", `<p>You may still be on the list. Please try again in a minute, or ${contact}.</p>`);
         }
         return html(200, "You're unsubscribed", "<p>You won't get any more updates from us.</p>");
       }
       if (path === '/admin' && req.method === 'POST') {
         const body = parse(await readBody(req, 100_000));
-        return json(...(await admin(body ?? {})));
+        return json(...(await inTurn(() => admin(body ?? {}))));
       }
       if (path !== '/signup') return json(404, { ok: false, error: 'Nothing is at this address.' });
 

@@ -11,7 +11,7 @@ export function pretend() {
     sheet: () => ({
       tabs: async () => (check(), Object.keys(g.tabs)),
       addTabs: async (t) => { check(); for (const x of t) g.tabs[x] = []; },
-      rows: async (tab) => (check(), structuredClone(g.tabs[tab])),
+      rows: async (tab) => (check(), g.onRead?.(tab), structuredClone(g.tabs[tab])),
       put: async (tab, cell, rows) => {
         check();
         const col = cell.charCodeAt(0) - 65, line = Number(cell.slice(1)) - 1;
@@ -38,12 +38,12 @@ export const stranger = generateKeyPairSync('ed25519').privateKey;
 export const config = (over = {}) => ({
   sheetId: 's', organization: 'Example Build', address: 'PO Box 1, Example, UT 84000', from: 'hello@example.com', mailbox: 'owner@example.com',
   owner: 'owner@example.com', ownerName: 'Pat Owner', mode: 'on', cap: 300, publicUrl: 'https://mail.example.com', allowedOrigins: ['https://example.com'],
-  source: 'Website form', adminPublicKey: PUBLIC_KEY, recaptchaMinScore: 0.5, linkSecret: 'pretend-secret', ...over,
+  source: 'Website form', adminPublicKey: PUBLIC_KEY, recaptchaMinScore: 0.5, linkSecret: 'pretend-secret', retryMs: 1, ...over,
 });
 export const PEOPLE_HEADER = ['Email', 'Name', 'Source', 'Signed up', 'Status', 'What they need', 'To do'];
 export const person = (email, status = 'subscribed', toDo = '', signedUp = '2026-01-01T00:00:00Z') => [email, 'Sam Sample', 'Knows Pat', signedUp, status, '', toDo];
 export function update(over = {}, key) {
-  const u = { id: 'u-12345678', kind: 'list', subject: 'News for {name}', body: 'Hi {name},\n\nHello.', sendAt: new Date(Date.now() - 1000).toISOString(), by: 'pat', at: new Date().toISOString(), ...over };
+  const u = { id: 'u-12345678', kind: 'list', subject: 'News for {name}', body: 'Hi {name},\n\nHello.', sendAt: new Date(Date.now() - 1000).toISOString(), by: 'pat', now: false, at: new Date().toISOString(), ...over };
   const s = signed(u, key);
   return [u.id, 'scheduled', u.subject, u.sendAt, u.by, s.signed, s.signature];
 }

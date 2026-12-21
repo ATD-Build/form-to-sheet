@@ -14,7 +14,7 @@ const post = (url, body, headers = {}) => fetch(`${url}/signup`, { method: 'POST
 const people = (g) => (g.tabs.People ?? []).slice(1);
 
 test('a sign-up becomes one row, waiting for its welcome', async () => {
-  const s = await start();
+  const s = await start({ mode: 'test' });
   assert.equal((await post(s.url, good())).status, 200);
   const [row] = people(s.g);
   assert.deepEqual([row[0], row[1], row[2], row[4], row[5], row[6]], ['sam@example.org', 'Sam Sample', 'Website form', 'subscribed', 'A website', 'welcome']);
@@ -22,7 +22,7 @@ test('a sign-up becomes one row, waiting for its welcome', async () => {
   s.stop();
 });
 test('signing up twice adds nothing and says the same thing', async () => {
-  const s = await start();
+  const s = await start({ mode: 'test' });
   const a = await (await post(s.url, good())).json(), b = await (await post(s.url, good())).json();
   assert.deepEqual(a, b);
   assert.equal(people(s.g).length, 1);
@@ -38,10 +38,10 @@ test('no opt-in, a bad email, a missing name or a filled hidden field saves noth
 test('someone who opted out stays opted out when the form is filled in again', async () => {
   const g = pretend();
   g.tabs.People = [PEOPLE_HEADER, person('sam@example.org', 'unsubscribed')];
-  const s = await start({}, g);
+  const s = await start({ mode: 'test' }, g);
   assert.equal((await post(s.url, good())).status, 200);
   assert.equal(people(g).length, 1);
-  assert.deepEqual([people(g)[0][4], people(g)[0][6]], ['unsubscribed', 'asked to come back']);
+  assert.deepEqual([people(g)[0][4], people(g)[0][6]], ['unsubscribed', `asked to come back ${new Date().toISOString().slice(0, 10)}`]);
   s.stop();
 });
 test('other websites, too many tries, a failed spam check and an open Sheet are refused', async () => {
@@ -49,8 +49,11 @@ test('other websites, too many tries, a failed spam check and an open Sheet are 
   assert.equal((await post(s.url, good(), { origin: 'https://evil.example' })).status, 403);
   g.key = 'k'; g.human = false;
   const c = await start({}, g);
+  const none = await start(); // real sending with no spam check: sign-ups wait
+  assert.equal((await post(none.url, good())).status, 503);
+  none.stop();
   assert.equal((await post(c.url, { ...good(), token: 't' })).status, 400);
-  const o = await start({}, Object.assign(pretend(), { open: true }));
+  const o = await start({ mode: 'test' }, Object.assign(pretend(), { open: true }));
   assert.equal((await post(o.url, good())).status, 503);
   // A made-up first address in the header does not get around the limit.
   let last;
@@ -81,7 +84,7 @@ test('a changed link is refused, and a failed save says they are still on the li
   g.sheetDown = true;
   const r = await fetch(linkFor(s.url, 'pretend-secret', 'sam@example.org'), { method: 'POST' });
   assert.equal(r.status, 502);
-  assert.match(await r.text(), /still on the list/);
+  assert.match(await r.text(), /may still be on the list/);
   s.stop();
 });
 
@@ -107,6 +110,12 @@ test('an email is saved once, shows in the overview, and can be canceled while i
   assert.equal((await (await ask(s.url, signed({ do: 'overview', at: now() }))).json()).updates[0].state, 'scheduled');
   assert.equal((await (await ask(s.url, signed({ do: 'cancel', at: now(), id: row[0] }))).json()).ok, true);
   assert.equal(s.g.tabs.Updates[1][1], 'canceled');
+  assert.match((await (await save()).json()).error, /already marked "canceled"/); // Back, then Send again
+  const [one, two] = [update({ id: 'u-22222222', sendAt: '2099-01-01T00:00:00Z' }), update({ id: 'u-22222222', now: true })];
+  const send = async (r) => (await ask(s.url, signed({ do: 'save', at: now(), update: r[5], updateSignature: r[6] }))).json();
+  assert.deepEqual((await Promise.all([send(one), send(one)])).map((r) => r.ok), [true, true]);
+  assert.equal(s.g.tabs.Updates.length, 3);
+  assert.match((await send(two)).error, /another time/);
   const forged = update({ id: 'u-87654321' }, stranger);
   assert.equal((await ask(s.url, signed({ do: 'save', at: now(), update: forged[5], updateSignature: forged[6] }))).status, 403);
   s.stop();

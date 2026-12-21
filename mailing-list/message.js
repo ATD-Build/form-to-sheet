@@ -4,11 +4,12 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const oneLine = (s) => String(s).replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
-const firstName = (name) => oneLine(name || '').split(' ')[0].slice(0, 40);
+// Anyone can type a name into the form, so only something that looks like a name is used: letters, ' and -.
+const firstName = (name) => { const n = oneLine(name || '').split(' ')[0]; return n.length <= 40 && /^[\p{L}\p{M}'’-]+$/u.test(n) ? n : ''; };
 const LINK = /\[([^\]\n]{1,300})\]\((https:\/\/[^\s)]{1,1000}|mailto:[^\s)]{1,300})\)/g;
 
 /** "Hi {name}," becomes "Hi Sam," or, with no name, "Hi there,". */
-export const fill = (text, { name, organization }) => text.replaceAll('{name}', firstName(name) || 'there').replaceAll('{organization}', organization);
+export const fill = (text, { name, organization }) => text.replaceAll('{organization}', () => organization).replaceAll('{name}', () => firstName(name) || 'there');
 
 function inline(s) {
   const out = [];

@@ -4,12 +4,14 @@
 //   Do not email  opt-outs and bounces. Rows are only ever added.
 //   Updates       the emails the owner wrote, each signed by the admin that made it.
 //   Sends         a line before and after every email. Rows are only ever added.
-export const PEOPLE = 'People', BLOCKED = 'Do not email', UPDATES = 'Updates', SENDS = 'Sends';
+//   Service       when the sender last ran, and what is wrong if something is.
+export const PEOPLE = 'People', BLOCKED = 'Do not email', UPDATES = 'Updates', SENDS = 'Sends', SERVICE = 'Service';
 const HEADERS = {
   [PEOPLE]: ['Email', 'Name', 'Source', 'Signed up', 'Status', 'What they need', 'To do'],
   [BLOCKED]: ['Email', 'When', 'Why'],
   [UPDATES]: ['Id', 'State', 'Subject', 'Send at', 'Written by', 'Signed', 'Signature'],
   [SENDS]: ['When', 'Which email', 'To', 'What happened', 'Run', 'Gmail id'],
+  [SERVICE]: ['Part', 'Last run', 'Problem'],
 };
 export const norm = (e) => String(e ?? '').trim().toLowerCase();
 export const EMAIL = /^[^\s@<>,;:"()[\]\\]+@[^\s@<>,;:"()[\]\\]+\.[^\s@<>,;:"()[\]\\]+$/;
@@ -62,13 +64,14 @@ export function createList(sheet) {
 
   /** What was sent, worked out from the Sends lines. The first run to claim an email holds it until it says "not sent". */
   async function sends() {
-    const held = new Map(), order = [];
+    const held = new Map(), order = [], bounces = new Set(); // bounces: notices already dealt with
     for (const r of (await read(SENDS)).rows) {
+      if (r['What happened'] === 'bounced') { bounces.add(r['Gmail id']); continue; }
       const k = `${r['Which email']} ${norm(r.To)}`, h = held.get(k);
       if (r['What happened'] === 'sending') { if (!h) { const n = { run: r.Run, when: Date.parse(r.When), id: r['Which email'], to: norm(r.To), result: 'sending' }; held.set(k, n); order.push(n); } }
       else if (h && h.run === r.Run) { if (r['What happened'] === 'not sent') { h.result = 'not sent'; held.delete(k); } else h.result = r['What happened']; }
     }
-    return { get: (id, to) => held.get(`${id} ${to}`), all: order.filter((n) => n.result !== 'not sent') };
+    return { get: (id, to) => held.get(`${id} ${to}`), all: order.filter((n) => n.result !== 'not sent'), bounces };
   }
   return {
     getReady, read, add, setPerson, audience, sends,
@@ -79,9 +82,9 @@ export function createList(sheet) {
     },
     async setUpdateState(id, state) {
       const { at, rows } = await read(UPDATES);
-      const row = rows.find((r) => r.Id === id);
-      if (row) await sheet.put(UPDATES, `${letter(at.State)}${row.line}`, [[state]]);
-      return !!row;
+      for (const r of rows) if (r.Id === id && r.State !== state) await sheet.put(UPDATES, `${letter(at.State)}${r.line}`, [[state]]);
     },
+    async setHealth(problem) { await getReady(); await sheet.put(SERVICE, 'A2', [['Sender', new Date().toISOString(), problem]]); },
+    async health() { const r = (await read(SERVICE)).rows[0]; return { lastRun: r?.['Last run'] ?? '', problem: r?.Problem ?? '' }; },
   };
 }

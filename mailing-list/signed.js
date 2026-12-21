@@ -22,5 +22,6 @@ export function problemWith(u) {
   if (typeof u.subject !== 'string' || !u.subject.trim() || u.subject.length > 200) return 'Write a subject (up to 200 characters).';
   if (typeof u.body !== 'string' || !u.body.trim() || u.body.length > 20_000) return 'Write the email (up to 20,000 characters).';
   if (typeof u.sendAt !== 'string' || !Number.isFinite(Date.parse(u.sendAt))) return 'Pick a date and time to send.';
+  if (typeof u.now !== 'boolean') return 'Send now, or pick a time.';
   return '';
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the mailing list into one organization's own Google Cloud project.
 # Run it in Cloud Shell. Safe to run again: it remembers your answers and updates what is already there.
-# To change one setting later, run it again and type the new answer.
+# To change one setting later, run it again and type the new answer. Type - to clear one.
 set -euo pipefail
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -10,19 +10,20 @@ again() { local n=0; until "$@"; do n=$((n + 1)); [ "$n" -ge 6 ] && return 1; sl
 
 cd "$(dirname "$0")"
 REGION="${REGION:-us-central1}"
-SAVED="$HOME/.mailing-list-settings"
-# shellcheck disable=SC1090
-[ -f "$SAVED" ] && . "$SAVED"
 
 ask() { # ask NAME "Question" ["used when left blank the first time"]
   local name="$1" now="${!1:-${3:-}}" answer
   read -rp "$2${now:+ [$now]}: " answer
-  printf -v "$name" '%s' "${answer:-$now}"
+  [ "$answer" = - ] && printf -v "$name" '' || printf -v "$name" '%s' "${answer:-$now}"
 }
 ask PROJECT "Google Cloud Project ID"
 gcloud projects describe "$PROJECT" --format='value(projectId)' >/dev/null 2>&1 || stop "Could not open project '$PROJECT'. Nothing was installed."
 [ "$(gcloud billing projects describe "$PROJECT" --format='value(billingEnabled)' 2>/dev/null)" = "True" ] ||
   stop "Project '$PROJECT' has no billing account. Add one at https://console.cloud.google.com/billing/linkedaccount?project=$PROJECT and run this again. Nothing was installed."
+# One file of answers per project, so one organization's settings are never offered to another.
+SAVED="$HOME/.mailing-list-$PROJECT"
+# shellcheck disable=SC1090
+if [ -f "$SAVED" ]; then . "$SAVED"; fi
 ask SHEET_ID "Your Google Sheet's address (or its ID)"
 SHEET_ID="$(printf '%s' "$SHEET_ID" | sed -E 's#.*/d/([^/?]+).*#\1#' | tr -d '[:space:]')"
 ask ALLOWED_ORIGINS "Your website address(es), separated by commas (example: https://www.example.com)"
@@ -71,8 +72,9 @@ say "3 of 6: Making the secret for unsubscribe links"
 # Made once and never replaced: a new one would break the links in emails already sent.
 gcloud secrets describe mailing-list-link-secret --project "$PROJECT" >/dev/null 2>&1 ||
   gcloud secrets create mailing-list-link-secret --replication-policy automatic --project "$PROJECT" --quiet
-[ -n "$(gcloud secrets versions list mailing-list-link-secret --project "$PROJECT" --limit 1 --format='value(name)')" ] ||
-  openssl rand -base64 32 | gcloud secrets versions add mailing-list-link-secret --data-file=- --project "$PROJECT" --quiet >/dev/null
+# On its own line, so a failed look-up stops the script here instead of passing for "none yet".
+VERSIONS="$(gcloud secrets versions list mailing-list-link-secret --project "$PROJECT" --limit 1 --format='value(name)')"
+if [ -z "$VERSIONS" ]; then openssl rand -base64 32 | gcloud secrets versions add mailing-list-link-secret --data-file=- --project "$PROJECT" --quiet >/dev/null; fi
 # The public part may read secrets in this project (this one, and recaptcha-secret if you add it). The sender, only this one.
 again gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$(at $PUBLIC)" \
   --role roles/secretmanager.secretAccessor --condition None --quiet >/dev/null
@@ -125,7 +127,15 @@ Left to do, the first time only:
        Client ID:  $(gcloud iam service-accounts describe "$(at $SENDER)" --project "$PROJECT" --format='value(oauth2ClientId)')
        Scopes:     https://www.googleapis.com/auth/gmail.send,https://www.googleapis.com/auth/gmail.readonly
 
-  3. Open this page. It should say "state":"working":
+  3. In Gmail, signed in as $MAILBOX: Settings > See all settings > Accounts > "Send mail as". Add
+     $FROM_ADDRESS if it is not listed. Without this nothing can be sent.
+
+  4. For the spam check: make a reCAPTCHA v3 key for your website (https://www.google.com/recaptcha/admin),
+     then save its secret key, in this project, as a secret named recaptcha-secret:
+       https://console.cloud.google.com/security/secret-manager?project=$PROJECT
+     Once sending is "on", sign-ups are refused until this is there.
+
+  5. Open this page. It should say "state":"working":
        $PUBLIC_URL/status
 
 The address for your website and admin settings:

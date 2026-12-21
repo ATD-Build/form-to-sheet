@@ -27,6 +27,7 @@ public part nor an edit in the Sheet can make it send something the owner didn't
 | Do not email | Opt-outs and bounces. It wins over the People tab. |
 | Updates | The emails written in the admin. |
 | Sends | A line before and after every email. |
+| Service | When the sender last ran, and what is wrong if something is. |
 
 - **Add someone by hand:** a row in People with their email, name, source ("Knows Pat"), and `subscribed`. They don't get a welcome. Only add people who know you.
 - **Someone asks by email to stop:** set their Status to `unsubscribed`.
@@ -38,7 +39,8 @@ public part nor an edit in the Sheet can make it send something the owner didn't
 - One email per person. No Cc, no Bcc.
 - It looks the person up again right before each email.
 - An email is written down before it goes. If it is unclear whether Gmail took it, it is not tried again.
-- No more than `DAILY_CAP` in any 24 hours. The rest wait. Welcomes, notices and tests may go up to 50 over.
+- No more than `DAILY_CAP` in any 24 hours. The rest wait. Up to 50 of those are kept free of updates, so sign-ups still get their welcome on a busy day.
+- An update that isn't finished 14 days after its time stops. Anyone who can edit the Sheet can add people to the list, so keep it private.
 - It starts in `test`: only the owner can get anything. `on` is a choice someone makes in the installer.
 - Every email has a visible unsubscribe link, the one-click headers and the mailing address. With no mailing address set, nobody on the list is emailed.
 - Opening an unsubscribe link changes nothing, because mail scanners open links. The button or the mail app's own unsubscribe does it.
@@ -60,9 +62,8 @@ public part nor an edit in the Sheet can make it send something the owner didn't
    ```
 
 4. Do the steps it prints at the end.
-5. For the spam check: make a reCAPTCHA v3 key, then in Secret Manager create a secret named `recaptcha-secret` holding its secret key.
-6. Send yourself a test and check that Gmail's "Show original" says PASS for SPF, DKIM and DMARC.
-7. When the owner approves, run the installer again and answer `on`.
+5. Send yourself a test and check that Gmail's "Show original" says PASS for SPF, DKIM and DMARC.
+6. When the owner approves, run the installer again and answer `on`.
 
 The welcome email is in `welcome.md`. Run the installer again after changing it.
 
