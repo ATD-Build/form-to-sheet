@@ -1,0 +1,13 @@
+{
+  "name": "mailing-list",
+  "version": "0.1.0",
+  "description": "Sign-ups, unsubscribes and update emails for one organization, kept in its own Google Sheet and sent from its own Gmail.",
+  "private": true,
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test --test-force-exit --test-timeout=20000 \"test/*.test.js\""
+  }
+}

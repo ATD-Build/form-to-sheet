@@ -1,5 +1,7 @@
 # form-to-sheet
 
+This repo holds two services. This page is about the form service. The mailing list (sign-ups and update emails) is in [`mailing-list/`](mailing-list/README.md).
+
 A small service that receives a website's waitlist form and adds each entry as a row in a Google Sheet.
 
 It runs in the Google Cloud project of whoever owns the Sheet. The website's visitor sends the entry straight
