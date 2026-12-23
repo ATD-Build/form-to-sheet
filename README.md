@@ -29,6 +29,43 @@ The website can describe its own forms, and each gets its own tab in the same Sh
 
 The list is read from `<your website>/forms.json`. Set `FORMS_URL` only if it lives somewhere else.
 
+## A Sheet per form, or per therapist
+
+- A form in the list may name a Sheet of its own (`"sheet": "<Sheet id>"`). Its entries go there instead of the main Sheet.
+- One choice question per form may route entries by the answer: `"route": { "<option>": "<Sheet id>" }`. A therapist
+  waitlist uses this: each therapist can have their own continuous waitlist Sheet, and an entry that picks them goes there.
+  An option with no Sheet uses the form's Sheet, or the main one.
+- Each of those Sheets must be shared, as Editor, with the service's Google identity (`/status` shows it as
+  `service_email`). Without that the entry is refused and the visitor is told nothing was saved.
+- Every Sheet is checked the same way as the main one: if it is open to anyone with the link, its entries are refused.
+  `/status` lists the other Sheets under `other_sheets` with whether the service can write to each and how it is shared.
+
+## Telling the website a new entry is in
+
+If Secret Manager holds a secret named `site-key`, the service sends `POST <website>/api/v1/forms/notify` after each
+saved entry, with that key, so the website can email staff "a new answer is in". It sends only the form's id and, for a
+routed form, the option chosen (a therapist's name). Never an answer. With no such secret nothing is sent. A failure
+here is logged and never undoes the saved entry.
+
+## Emailing a form's answers
+
+A form can ask for its answers to be emailed (the website's `email_answers` list), such as a contact form whose message
+staff want to read and reply to. The service sends it through Gmail **as `MAIL_FROM`, from your own Google Workspace**,
+so the answers stay with Google and never pass through the website. It sends only to addresses in `MAIL_DOMAINS`
+(default: `MAIL_FROM`'s domain), whatever the website's list says. Reply-To is the person who wrote.
+
+There is no stored key. The service signs for its own identity (it holds the Service Account Token Creator role on
+itself) and trades that for a Gmail token that can only send. A Workspace admin allows it once under Security > API
+controls > Domain-wide delegation: this service's client ID with the scope `https://www.googleapis.com/auth/gmail.send`.
+`install.sh` prints the client ID. If sending fails, the entry is still saved, `/status` shows `"email": "failing"`,
+and the website is told it was not emailed, so it sends its plain notice instead.
+
+## Newsletter sign-ups
+
+A sign-up is saved like any other entry: in the form's tab in the Sheet (the newsletter form's own tab, or the
+"sign me up" column on a contact form). Nothing is sent to the website. Sending newsletters from the practice's
+Workspace, with the lists kept in a Google Sheet, is planned for a later version.
+
 ## How it protects the form
 
 - Only pages on the website addresses you list may send entries.
@@ -46,6 +83,8 @@ The list is read from `<your website>/forms.json`. Set `FORMS_URL` only if it li
 | `SHEET_ID` | The long code in the Sheet's address, between `/d/` and `/edit`. |
 | `ALLOWED_ORIGINS` | Website addresses that may send entries, separated by commas. |
 | `RECAPTCHA_MIN_SCORE` | Lowest reCAPTCHA score accepted. Default 0.5. |
+| `MAIL_FROM` | Optional. The Workspace address form answers are emailed from. Empty: nothing is emailed. |
+| `MAIL_DOMAINS` | Optional. Domains answers may be emailed to, separated by commas. Default: `MAIL_FROM`'s domain. |
 
 The reCAPTCHA secret key is not a setting. It is kept in Secret Manager, in the same project, as a secret named
 `recaptcha-secret`. With no such secret the spam check is off.
@@ -68,10 +107,13 @@ The reCAPTCHA secret key is not a setting. It is kept in Secret Manager, in the 
 
 4. Share the Sheet, as Editor, with the service's Google identity. It looks like
    `waitlist-form@YOUR-PROJECT.iam.gserviceaccount.com`. The install prints the exact address.
-5. For the spam check: in the Cloud console open **Security > Secret Manager**, create a secret named
-   `recaptcha-secret`, and paste your reCAPTCHA secret key as its value.
-6. Open the service's address followed by `/status`. It should say `"state":"working"`.
-7. Paste the service's address into the website's admin.
+5. For the spam check (optional; only if the website's pages load reCAPTCHA): in the Cloud console open
+   **Security > Secret Manager**, create a secret named `recaptcha-secret`, and paste your reCAPTCHA secret key as its
+   value. Leave it out if the website does not send a reCAPTCHA token, or every entry will be refused.
+6. To have staff emailed about new entries: in the website's admin make an API key with the editor role, then in
+   **Security > Secret Manager** create a secret named `site-key` and paste the key as its value.
+7. Open the service's address followed by `/status`. It should say `"state":"working"`.
+8. Paste the service's address into the website's admin.
 
 ## Checking it on your own computer
 
